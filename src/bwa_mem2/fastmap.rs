@@ -330,12 +330,18 @@ fn is_http_url(path: &str) -> bool {
     path.starts_with("http://") || path.starts_with("https://")
 }
 
+#[cfg(feature = "remote")]
 fn open_remote_reader(url: &str) -> Result<Box<dyn Read + Send>, ()> {
     let response = ureq::get(url)
         .header("User-Agent", "bwa-mem2-rs")
         .call()
         .map_err(|_| ())?;
     Ok(Box::new(response.into_body().into_reader()))
+}
+
+#[cfg(not(feature = "remote"))]
+fn open_remote_reader(_url: &str) -> Result<Box<dyn Read + Send>, ()> {
+    Err(())
 }
 
 fn fetch_remote_bytes(url: &str) -> Result<Vec<u8>, ()> {

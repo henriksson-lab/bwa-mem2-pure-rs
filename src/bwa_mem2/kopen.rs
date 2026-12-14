@@ -64,12 +64,18 @@ impl Default for koaux_t {
     }
 }
 
+#[cfg(feature = "remote")]
 fn open_remote_reader(url: &str) -> Option<Box<dyn Read + Send>> {
     let response = ureq::get(url)
         .header("User-Agent", "bwa-mem2-rs")
         .call()
         .ok()?;
     Some(Box::new(response.into_body().into_reader()))
+}
+
+#[cfg(not(feature = "remote"))]
+fn open_remote_reader(_url: &str) -> Option<Box<dyn Read + Send>> {
+    None
 }
 
 fn remote_aux(url: &str, type_: i32) -> Option<koaux_t> {
