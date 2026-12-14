@@ -33,9 +33,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "bwa-mem2-rs"
 path = "src/bin/bwa-mem2-rs.rs"
+required-features = ["cli"]
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive"], optional = true }
 cpu-time = "1.0"
 flate2 = "1"
 libc = "0.2"
@@ -44,6 +45,7 @@ rayon = "1.10"
 ureq = "3.3"
 
 [features]
+cli = ["dep:clap"]
 default = []
 mimalloc = ["dep:mimalloc"]
 

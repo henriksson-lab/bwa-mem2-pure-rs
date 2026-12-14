@@ -1,12 +1,14 @@
+use std::io::BufRead;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::bwa_mem2::bntseq::bntseq_t;
-use crate::bwa_mem2::bwa::bseq1_t;
+use crate::bwa_mem2::bntseq::{bntseq_t, pack_forward_reference};
+use crate::bwa_mem2::bwa::{bseq1_t, bwa_fill_scmat};
 use crate::bwa_mem2::bwamem::{mem_opt_init, with_current_rayon_pool, MEM_F_PE};
 use crate::bwa_mem2::bwamem::{mem_opt_t, worker_t};
 use crate::bwa_mem2::fastmap::{
-    ktp_aux_t, ktp_data_t, load_reference_genome, memory_alloc, process_batch,
+    apply_intra_contig_scores, ktp_aux_t, ktp_data_t, load_reference_genome, memory_alloc,
+    process_batch,
 };
 use crate::bwa_mem2::fmi_search::FMI_search;
 use crate::output::RunOutput;
@@ -74,6 +76,14 @@ impl MemAligner {
             .build()
     }
 
+    /// Build a paired-end aligner from a buffered FASTA source without writing index files.
+    pub fn from_fasta(reference: impl BufRead, threads: usize) -> Result<Self> {
+        let (bns, pac) = pack_forward_reference(reference)
+            .map_err(|error| format!("failed to read the BWA-MEM2 reference: {error}"))?;
+        let (fmi, ref_string) = FMI_search::from_packed_reference(bns, pac)?;
+        Self::from_index(fmi, ref_string, threads, None)
+    }
+
     fn new_inner(
         index_prefix: &Path,
         threads: usize,
@@ -98,6 +108,15 @@ impl MemAligner {
         let l_pac = fmi.base.idx.bns.as_ref().expect("bns checked above").l_pac;
         let ref_string = load_reference_genome(prefix, l_pac.saturating_mul(2))?;
 
+        Self::from_index(fmi, ref_string, threads, rayon_pool)
+    }
+
+    fn from_index(
+        fmi: FMI_search,
+        ref_string: Vec<u8>,
+        threads: usize,
+        rayon_pool: Option<Arc<rayon::ThreadPool>>,
+    ) -> Result<Self> {
         let mut opt = *mem_opt_init();
         opt.n_threads = i32::try_from(threads.max(1))
             .map_err(|_| format!("thread count is too large: {}", threads))?;
@@ -108,7 +127,8 @@ impl MemAligner {
             ref_string,
             ..Default::default()
         };
-        worker.nthreads = i16::try_from(opt.n_threads.max(1)).expect("nthreads");
+        worker.nthreads = i16::try_from(opt.n_threads)
+            .map_err(|_| format!("thread count is too large: {threads}"))?;
         let actual_chunk_size = opt.chunk_size * i64::from(opt.n_threads.max(1));
         let nreads = i32::try_from(actual_chunk_size / 151 + 10)
             .map_err(|_| format!("estimated read capacity is too large: {actual_chunk_size}"))?;
@@ -134,6 +154,18 @@ impl MemAligner {
 
     pub fn opt_mut(&mut self) -> &mut mem_opt_t {
         &mut self.opt
+    }
+
+    /// Apply the CLI's `-x intractg` scoring preset, including its substitution matrix.
+    pub fn set_intra_contig_preset(&mut self) {
+        apply_intra_contig_scores(&mut self.opt, true, true, true);
+        bwa_fill_scmat(self.opt.a, self.opt.b, &mut self.opt.mat);
+    }
+
+    /// The CLI's default number of sequence bases to collect per batch.
+    /// Batch boundaries affect paired-end insert-size estimation.
+    pub fn batch_bases(&self) -> u64 {
+        (self.opt.chunk_size.max(1) as u64).saturating_mul(self.opt.n_threads.max(1) as u64)
     }
 
     pub fn sam_header(&self) -> Result<String> {
@@ -303,12 +335,15 @@ mod tests {
     use super::MemAlignerBuilder;
     use super::MemReadPair;
     use crate::bwa_mem2::bntseq::bns_fasta2bntseq;
+    #[cfg(feature = "cli")]
     use crate::bwa_mem2::fastmap::main_mem;
     use crate::bwa_mem2::fmi_search::FMI_search;
     use crate::output::{RunOutput, SharedWriterOutput};
     use rayon::ThreadPoolBuilder;
     use std::fs;
-    use std::io::{Cursor, Write};
+    use std::io::Cursor;
+    #[cfg(feature = "cli")]
+    use std::io::Write;
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -430,6 +465,56 @@ mod tests {
     }
 
     #[test]
+    fn in_memory_reference_matches_file_index() {
+        let dir = unique_temp_dir("bwa_mem2_rs_memory_index");
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let prefix = dir.join("ref");
+        let prefix_str = prefix.to_str().expect("utf8 path");
+        let reference = deterministic_reference(801);
+        let fasta = format!(
+            ">chr1 note\n{}NNRy{}\n>chr2\n{}\n",
+            &reference[..400],
+            &reference[400..],
+            deterministic_reference(37)
+        );
+
+        bns_fasta2bntseq(fasta.as_bytes(), prefix_str, 1);
+        FMI_search::ctor(prefix_str).build_index();
+        let mut disk = MemAligner::new(&prefix, 1).expect("load generated index");
+        let mut memory = MemAligner::from_fasta(fasta.as_bytes(), 1).expect("build in memory");
+
+        assert_eq!(memory.sam_header().unwrap(), disk.sam_header().unwrap());
+        assert_eq!(memory.worker.ref_string, disk.worker.ref_string);
+        let bns = memory.bns().unwrap();
+        assert_eq!(bns.anns, disk.bns().unwrap().anns);
+        assert_eq!(bns.ambs, disk.bns().unwrap().ambs);
+        assert!(bns.fp_pac.is_none());
+        let quality = [b'I'; 75];
+        let pairs = [MemReadPair {
+            name: "pair",
+            r1: &reference.as_bytes()[250..325],
+            q1: &quality,
+            r2: &reference.as_bytes()[410..485],
+            q2: &quality,
+        }];
+        let alignments = memory.align_pairs(&pairs).expect("align with memory index");
+        assert!(alignments.iter().any(|sam| sam.contains("\tchr1\t")));
+        assert_eq!(
+            alignments,
+            disk.align_pairs(&pairs).expect("align with file index")
+        );
+        drop(disk);
+        fs::remove_dir_all(dir).expect("remove index files");
+    }
+
+    #[test]
+    fn in_memory_reference_rejects_empty_fasta() {
+        let result = MemAligner::from_fasta(b">empty\n".as_slice(), 1);
+        assert!(matches!(result, Err(error) if error == "reference has no bases"));
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
     fn mem_aligner_matches_stock_fastmap_process_for_paired_batch() {
         let dir = unique_temp_dir("bwa_mem2_rs_mem_api_parity");
         fs::create_dir_all(&dir).expect("create temp dir");
@@ -489,6 +574,8 @@ mod tests {
             "mem".to_string(),
             "-o".to_string(),
             out.to_str().expect("utf8").to_string(),
+            "-x".to_string(),
+            "intractg".to_string(),
             "-t".to_string(),
             "1".to_string(),
             "-k".to_string(),
@@ -509,7 +596,10 @@ mod tests {
             .map(|line| line.to_string())
             .collect::<Vec<_>>();
 
-        let mut aligner = MemAligner::new(&prefix, 1).expect("load generated index");
+        let mut aligner =
+            MemAligner::from_fasta(fasta.as_bytes(), 1).expect("build index in memory");
+        aligner.set_intra_contig_preset();
+        assert_eq!(aligner.batch_bases(), 10_000_000);
         {
             let opt = aligner.opt_mut();
             opt.min_seed_len = 2;

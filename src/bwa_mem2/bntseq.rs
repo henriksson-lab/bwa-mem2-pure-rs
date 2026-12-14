@@ -171,11 +171,12 @@ pub(crate) fn gzip_or_plain_reader_from_read(
 }
 
 fn parse_fasta<R: BufRead>(reader: R) -> Vec<SequenceRecord> {
+    read_sequence_records(reader).expect("read fasta")
+}
+
+fn read_sequence_records(reader: impl BufRead) -> std::io::Result<Vec<SequenceRecord>> {
     let mut records = Vec::new();
-    let lines = reader
-        .lines()
-        .collect::<Result<Vec<_>, _>>()
-        .expect("read fasta");
+    let lines = reader.lines().collect::<std::io::Result<Vec<_>>>()?;
     let mut i = 0;
     while i < lines.len() {
         let line = &lines[i];
@@ -221,7 +222,7 @@ fn parse_fasta<R: BufRead>(reader: R) -> Vec<SequenceRecord> {
         }
         records.push(SequenceRecord { name, comment, seq });
     }
-    records
+    Ok(records)
 }
 
 /// Write the `.ann` and `.amb` companion files for a `bntseq_t`.
@@ -509,25 +510,10 @@ fn add1(
 /// * `for_only` - if nonzero, skip the reverse-complement half
 #[doc = "Original function: bns_fasta2bntseq:298"]
 pub fn bns_fasta2bntseq<R: BufRead>(reader: R, prefix: &str, for_only: i32) -> i64 {
-    let records = parse_fasta(reader);
-    let mut bns = bntseq_t {
-        // fixed seed for random generator (matches C++ bntseq.cpp:314)
-        seed: 11,
-        ..Default::default()
-    };
-    let mut m_pac = 0x10000_i64;
-    let mut pac = vec![0_u8; usize::try_from(m_pac / 4).expect("initial pac size")];
-
-    // Mirror glibc srand48(bns.seed): X = ((seed & 0xFFFFFFFF) << 16) | 0x330e (48-bit state).
-    // C++ bntseq.cpp:315 calls this once before the per-record add1 loop.
-    let mut rng_state: u64 = (((bns.seed as u32) as u64) << 16) | 0x330e_u64;
-    for record in &records {
-        add1(record, &mut bns, &mut pac, &mut m_pac, &mut rng_state);
-    }
-
+    let (mut bns, mut pac) = pack_forward_reference(reader).expect("pack reference");
     if for_only == 0 {
         // add the reverse complemented sequence after the forward strand
-        m_pac = ((bns.l_pac * 2 + 3) / 4) * 4;
+        let m_pac = ((bns.l_pac * 2 + 3) / 4) * 4;
         pac.resize(usize::try_from(m_pac / 4).expect("reverse pac resize"), 0);
         let original_l_pac = bns.l_pac;
         let mut l = original_l_pac - 1;
@@ -564,6 +550,33 @@ pub fn bns_fasta2bntseq<R: BufRead>(reader: R, prefix: &str, for_only: i32) -> i
 
     bns_dump(&bns, prefix);
     ret
+}
+
+pub(crate) fn pack_forward_reference(reader: impl BufRead) -> std::io::Result<(bntseq_t, Vec<u8>)> {
+    let records = read_sequence_records(reader)?;
+    if records
+        .iter()
+        .any(|record| record.seq.len() > i32::MAX as usize)
+    {
+        return Err(std::io::Error::other("reference contig is too long"));
+    }
+    let mut bns = bntseq_t {
+        // fixed seed for random generator (matches C++ bntseq.cpp:314)
+        seed: 11,
+        ..Default::default()
+    };
+    let mut m_pac = 0x10000_i64;
+    let mut pac = vec![0_u8; usize::try_from(m_pac / 4).expect("initial pac size")];
+
+    // Mirror glibc srand48(bns.seed): X = ((seed & 0xFFFFFFFF) << 16) | 0x330e (48-bit state).
+    // C++ bntseq.cpp:315 calls this once before the per-record add1 loop.
+    let mut rng_state: u64 = (((bns.seed as u32) as u64) << 16) | 0x330e_u64;
+    for record in &records {
+        add1(record, &mut bns, &mut pac, &mut m_pac, &mut rng_state);
+    }
+
+    pac.resize(usize::try_from(bns.l_pac / 4 + 1).expect("pac length"), 0);
+    Ok((bns, pac))
 }
 
 /// CLI driver for the `fa2pac` subcommand.

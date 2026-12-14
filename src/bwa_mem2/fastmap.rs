@@ -8,15 +8,19 @@
 //! Port of `bwa-mem2/src/fastmap.h` + `bwa-mem2/src/fastmap.cpp`.
 
 use crate::bwa_mem2::bandedswa::SeqPair;
+#[cfg(feature = "cli")]
 use crate::bwa_mem2::bntseq::bntseq_t;
-use crate::bwa_mem2::bwa::{
-    bseq1_t, bseq_classify, bseq_read_orig, bwa_fill_scmat, bwa_insert_header, bwa_print_sam_hdr,
-    bwa_set_rg, BWA_VERBOSE,
-};
+use crate::bwa_mem2::bwa::{bseq1_t, bseq_classify, bseq_read_orig, BWA_VERBOSE};
+#[cfg(feature = "cli")]
+use crate::bwa_mem2::bwa::{bwa_fill_scmat, bwa_insert_header, bwa_print_sam_hdr, bwa_set_rg};
 use crate::bwa_mem2::bwamem::{debug_rss, mem_opt_t, mem_pestat_t, mem_process_seqs, worker_t};
+#[cfg(feature = "cli")]
 use crate::bwa_mem2::fmi_search::FMI_search;
 use crate::bwa_mem2::kseq::kseq_t;
-use crate::bwa_mem2::utils::{err_fclose, err_fwrite, err_xopen_core_lit, ErrFile};
+#[cfg(feature = "cli")]
+use crate::bwa_mem2::utils::{err_fclose, err_xopen_core_lit};
+use crate::bwa_mem2::utils::{err_fwrite, ErrFile};
+#[cfg(feature = "cli")]
 use clap::Parser;
 use flate2::read::MultiGzDecoder;
 use rayon::scope;
@@ -96,6 +100,7 @@ pub fn load_reference_genome(index_prefix: &str, expected_len: i64) -> Result<Ve
     Ok(reference)
 }
 
+#[cfg(feature = "cli")]
 #[derive(Debug, Parser)]
 #[command(name = "mem", disable_help_flag = true)]
 struct MemCli {
@@ -360,25 +365,38 @@ fn read_bytes_input(path: &str) -> Result<Vec<u8>, ()> {
     }
 }
 
+pub(crate) fn apply_intra_contig_scores(
+    opt: &mut mem_opt_t,
+    gap_open: bool,
+    mismatch: bool,
+    clipping: bool,
+) {
+    if gap_open {
+        opt.o_del = 16;
+        opt.o_ins = 16;
+    }
+    if mismatch {
+        opt.b = 9;
+    }
+    if clipping {
+        opt.pen_clip5 = 5;
+        opt.pen_clip3 = 5;
+    }
+}
+
+#[cfg(feature = "cli")]
 fn apply_mode(opt: &mut mem_opt_t, cli: &MemCli) -> Result<(), ()> {
     let Some(mode) = cli.mode.as_deref() else {
         return Ok(());
     };
     eprintln!("WARNING: bwa-mem2 doesn't work well with long reads or contigs; please use minimap2 instead.");
     match mode {
-        "intractg" => {
-            if cli.gap_open.is_none() {
-                opt.o_del = 16;
-                opt.o_ins = 16;
-            }
-            if cli.b.is_none() {
-                opt.b = 9;
-            }
-            if cli.clip_pen.is_none() {
-                opt.pen_clip5 = 5;
-                opt.pen_clip3 = 5;
-            }
-        }
+        "intractg" => apply_intra_contig_scores(
+            opt,
+            cli.gap_open.is_none(),
+            cli.b.is_none(),
+            cli.clip_pen.is_none(),
+        ),
         "pacbio" | "pbref" | "ont2d" => {
             if cli.gap_open.is_none() {
                 opt.o_del = 1;
@@ -936,6 +954,7 @@ pub(crate) static MAIN_MEM_TEST_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> 
     std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
 
 #[doc = "Original function: main_mem:616"]
+#[cfg(feature = "cli")]
 pub fn main_mem(argv: &[String]) -> i32 {
     let cli = match MemCli::try_parse_from(argv) {
         Ok(cli) => cli,
@@ -1286,7 +1305,7 @@ fn usage_text(opt: &mem_opt_t) -> String {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli"))]
 mod tests {
     use super::{
         cpuid, ht_status, kt_pipeline, load_reference_genome, main_mem, memory_alloc,

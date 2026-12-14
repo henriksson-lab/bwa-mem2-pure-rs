@@ -325,6 +325,14 @@ pub fn compare_smem_ord(a: &SMEM, b: &SMEM) -> std::cmp::Ordering {
         .then_with(|| b.n.cmp(&a.n))
 }
 
+fn append_bidirectional_reference(pac: &[u8], len: usize, reference: &mut String) {
+    const BASES: [char; 4] = ['A', 'C', 'G', 'T'];
+    let decode = |i: usize| usize::from((pac[i >> 2] >> ((3 - (i & 3)) << 1)) & 3);
+    reference.reserve(len * 2);
+    reference.extend((0..len).map(|i| BASES[decode(i)]));
+    reference.extend((0..len).rev().map(|i| BASES[3 - decode(i)]));
+}
+
 impl FMI_search {
     /// Construct an `FMI_search` whose on-disk artefacts share the prefix `fname`.
     ///
@@ -394,27 +402,11 @@ impl FMI_search {
         let mut buf = vec![0_u8; usize::try_from(pac_size).expect("pac size")];
         fp.read_exact(&mut buf).expect("read pac");
 
-        for i in 0..seq_len {
-            let nt = (buf[usize::try_from(i >> 2).expect("idx")] >> ((3 - (i & 3)) << 1)) & 3;
-            reference_seq.push(match nt {
-                0 => 'A',
-                1 => 'C',
-                2 => 'G',
-                3 => 'T',
-                _ => panic!("ERROR! Value of nt is not in 0,1,2,3!"),
-            });
-        }
-
-        for i in (0..usize::try_from(seq_len).expect("seq len")).rev() {
-            let c = reference_seq.as_bytes()[i] as char;
-            reference_seq.push(match c {
-                'A' => 'T',
-                'C' => 'G',
-                'G' => 'C',
-                'T' => 'A',
-                _ => unreachable!(),
-            });
-        }
+        append_bidirectional_reference(
+            &buf,
+            usize::try_from(seq_len).expect("seq len"),
+            reference_seq,
+        );
     }
 
     /// Write the checkpointed FM-index (`<ref>.bwt.2bit.64`) from an
@@ -529,32 +521,14 @@ impl FMI_search {
 
     fn build_fm_index_from_suffixes<T>(
         &mut self,
-        ref_file_name: &str,
         binary_seq: &[u8],
         ref_seq_len: i64,
         suffixes: Vec<T>,
         count: &[i64; 5],
-    ) -> i32
-    where
+    ) where
         T: Copy + Into<i64>,
     {
-        let outname = format!("{ref_file_name}{CP_FILENAME_SUFFIX}");
-        let mut outstream = BufWriter::with_capacity(
-            1 << 20,
-            File::create(&outname)
-                .unwrap_or_else(|e| panic!("fail to open file '{outname}' : {e}")),
-        );
-
         let ref_seq_len_with_sentinel = ref_seq_len + 1;
-        outstream
-            .write_all(&ref_seq_len_with_sentinel.to_le_bytes())
-            .expect("write ref len");
-        for value in count {
-            outstream
-                .write_all(&value.to_le_bytes())
-                .expect("write count");
-        }
-
         let ref_seq_len_aligned =
             (((usize::try_from(ref_seq_len_with_sentinel).expect("len") + CP_BLOCK_SIZE - 1)
                 / CP_BLOCK_SIZE)
@@ -611,21 +585,13 @@ impl FMI_search {
             }
             cp_count[usize::from(bwt[i])] += 1;
         }
-        write_cp_occ_slice_le(&mut outstream, &cp_occ);
         self.cp_occ = cp_occ;
-
-        write_i8_slice(&mut outstream, &sa_ms_byte);
-        write_u32_slice_le(&mut outstream, &sa_ls_word);
-        outstream
-            .write_all(&sentinel_index.to_le_bytes())
-            .expect("write sentinel");
 
         self.reference_seq_len = ref_seq_len_with_sentinel;
         self.sentinel_index = sentinel_index;
         self.count = *count;
         self.sa_ms_byte = sa_ms_byte;
         self.sa_ls_word = sa_ls_word;
-        0
     }
 
     /// Build the full FM-index for the `.pac` reference at `self.file_name`.
@@ -644,6 +610,61 @@ impl FMI_search {
         let pac_file_name = format!("{prefix}.pac");
         let mut reference_seq = String::new();
         self.pac2nt(&pac_file_name, &mut reference_seq);
+        let binary_ref_seq = self.index_reference(reference_seq);
+        std::fs::write(format!("{prefix}.0123"), &binary_ref_seq).expect("write binary ref");
+        let outname = format!("{prefix}{CP_FILENAME_SUFFIX}");
+        let mut outstream = BufWriter::with_capacity(
+            1 << 20,
+            File::create(&outname)
+                .unwrap_or_else(|e| panic!("fail to open file '{outname}' : {e}")),
+        );
+        outstream
+            .write_all(&self.reference_seq_len.to_le_bytes())
+            .expect("write ref len");
+        for value in self.count {
+            outstream
+                .write_all(&value.to_le_bytes())
+                .expect("write count");
+        }
+        write_cp_occ_slice_le(&mut outstream, &self.cp_occ);
+        write_i8_slice(&mut outstream, &self.sa_ms_byte);
+        write_u32_slice_le(&mut outstream, &self.sa_ls_word);
+        outstream
+            .write_all(&self.sentinel_index.to_le_bytes())
+            .expect("write sentinel");
+        0
+    }
+
+    pub(crate) fn from_packed_reference(
+        mut bns: crate::bwa_mem2::bntseq::bntseq_t,
+        pac: Vec<u8>,
+    ) -> Result<(Self, Vec<u8>), String> {
+        let len = usize::try_from(bns.l_pac).map_err(|_| "invalid reference length")?;
+        if len == 0 {
+            return Err("reference has no bases".into());
+        }
+        if len as u64 > (0x7fff_ffff_ff - 1) / 2 || len.checked_mul(2).is_none() {
+            return Err("reference is too long for BWA-MEM2".into());
+        }
+        let mut index = Self::ctor("");
+        let mut reference = String::new();
+        append_bidirectional_reference(&pac, len, &mut reference);
+        let reference = index.index_reference(reference);
+        index.init_search_masks();
+        for value in &mut index.count {
+            *value += 1;
+        }
+        for ann in &mut bns.anns {
+            if ann.anno == "(null)" {
+                ann.anno.clear();
+            }
+        }
+        index.base.idx.bns = Some(bns);
+        index.base.idx.pac = pac;
+        Ok((index, reference))
+    }
+
+    fn index_reference(&mut self, reference_seq: String) -> Vec<u8> {
         let pac_len = i64::try_from(reference_seq.len()).expect("reference seq len");
 
         let mut binary_ref_seq = Vec::with_capacity(usize::try_from(pac_len).expect("cap"));
@@ -667,13 +688,11 @@ impl FMI_search {
         count[1] = count[0];
         count[0] = 0;
 
-        let binary_ref_name = format!("{prefix}.0123");
-        std::fs::write(&binary_ref_name, &binary_ref_seq).expect("write binary ref");
-
         let counts5 = [count[0], count[1], count[2], count[3], count[4]];
         let suffixes = sais_suffixes_i64_upstream_port_mapped(reference_seq.as_bytes());
         drop(reference_seq);
-        self.build_fm_index_from_suffixes(&prefix, &binary_ref_seq, pac_len, suffixes, &counts5)
+        self.build_fm_index_from_suffixes(&binary_ref_seq, pac_len, suffixes, &counts5);
+        binary_ref_seq
     }
 
     /// Load the checkpointed FM-index from `<self.file_name>.bwt.2bit.64`
@@ -685,13 +704,7 @@ impl FMI_search {
     /// and the sentinel index. Panics on any I/O failure.
     #[doc = "Original function: FMI_search::load_index:384"]
     pub fn load_index(&mut self) {
-        self.one_hot_mask_array = vec![0_u64; 64];
-        self.one_hot_mask_array[0] = 0;
-        let base = 0x8000_0000_0000_0000_u64;
-        self.one_hot_mask_array[1] = base;
-        for i in 2..64 {
-            self.one_hot_mask_array[i] = (self.one_hot_mask_array[i - 1] >> 1) | base;
-        }
+        self.init_search_masks();
 
         let ref_file_name = self.file_name.clone();
         let cp_file_name = format!("{ref_file_name}{CP_FILENAME_SUFFIX}");
@@ -741,6 +754,16 @@ impl FMI_search {
         );
         self.base.bwa_idx_load_ele(&ref_file_name, BWA_IDX_ALL);
         eprintln!("* Done reading Index!!");
+    }
+
+    fn init_search_masks(&mut self) {
+        self.one_hot_mask_array = vec![0_u64; 64];
+        self.one_hot_mask_array[0] = 0;
+        let base = 0x8000_0000_0000_0000_u64;
+        self.one_hot_mask_array[1] = base;
+        for i in 2..64 {
+            self.one_hot_mask_array[i] = (self.one_hot_mask_array[i - 1] >> 1) | base;
+        }
     }
 
     /// Advance one SMEM-search step per active read on the calling thread.

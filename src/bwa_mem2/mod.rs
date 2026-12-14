@@ -21,6 +21,7 @@ pub mod kswv;
 pub(crate) mod kthread;
 pub mod kvec;
 pub mod r#macro;
+#[cfg(feature = "cli")]
 pub mod main;
 pub(crate) mod memcpy_bwamem;
 pub(crate) mod profiling;

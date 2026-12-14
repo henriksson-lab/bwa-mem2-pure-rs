@@ -41,7 +41,7 @@ This blurb might be out of date. Go to [this page](https://github.com/henriksson
 A release build is required — the workload is CPU-bound and a debug build is roughly an order of magnitude slower.
 
 ```sh
-cargo build --release --bin bwa-mem2-rs
+cargo build --features cli --release --bin bwa-mem2-rs
 ```
 
 The binary is written to `target/release/bwa-mem2-rs` and mirrors the upstream subcommands:
@@ -76,7 +76,7 @@ because the FM-index and `.0123` reference are read directly into very large
 allocations. Enable mimalloc when steady-state throughput matters more than
 one-process startup time. For profiling builds that keep release optimizations
 plus debug symbols, use the `profiling` profile: `cargo build --profile
-profiling --bin bwa-mem2-rs` (output at `target/profiling/bwa-mem2-rs`).
+profiling --features cli --bin bwa-mem2-rs` (output at `target/profiling/bwa-mem2-rs`).
 
 ## Library Usage
 
@@ -86,6 +86,10 @@ Add the crate to your `Cargo.toml`:
 [dependencies]
 bwa-mem2-pure-rs = "0.2"
 ```
+
+Use `MemAligner::from_fasta` with a buffered FASTA source to build the reference
+index in memory. Apply `set_intra_contig_preset` for the CLI's `-x intractg`
+scoring and use `batch_bases` to match its default paired-end batch size.
 
 Load an existing `bwa-mem2` index once, then align paired reads in batches:
 
