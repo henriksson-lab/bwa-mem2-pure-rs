@@ -2928,14 +2928,9 @@ pub fn worker_sam(data: &mut worker_t, seqid: i32, batch_size: i32, tid: i32) {
                 regs.n = 0;
                 regs.m = 0;
             }
-            seq_pair[0].name = None;
-            seq_pair[0].comment = None;
-            seq_pair[0].seq = None;
-            seq_pair[0].qual = None;
-            seq_pair[1].name = None;
-            seq_pair[1].comment = None;
-            seq_pair[1].seq = None;
-            seq_pair[1].qual = None;
+            for read in seq_pair {
+                release_sam_input(read);
+            }
         }
         aln.clear();
         data.mmc.aln[tid_usize] = aln;
@@ -2988,10 +2983,7 @@ pub fn worker_sam(data: &mut worker_t, seqid: i32, batch_size: i32, tid: i32) {
             clear_vec_with_cap(&mut data.regs[i].a, KEEP_REG_CAP);
             data.regs[i].n = 0;
             data.regs[i].m = 0;
-            data.seqs[i].name = None;
-            data.seqs[i].comment = None;
-            data.seqs[i].seq = None;
-            data.seqs[i].qual = None;
+            release_sam_input(&mut data.seqs[i]);
         }
     }
 }
@@ -3412,11 +3404,6 @@ pub fn mem_reg2sam(
     };
     // Take aa from thread-local; restored cleared at function end.
     let mut aa = MEM_REG2SAM_AA_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    // Pre-size for a typical SAM record (~500B) to skip the early grow-allocs that show up in
-    // mem_aln2sam's per-record kputw/kputs calls. The kstring buffer is moved into s.sam at the
-    // end, so we pay one malloc per record either way — this just makes it the right size.
-    let mut str_ = kstring_t::default();
-    ks_resize(&mut str_, 512);
     let mut l = 0_i32;
 
     for k in 0..a.n {
@@ -3464,24 +3451,13 @@ pub fn mem_reg2sam(
     }
 
     if aa.is_empty() {
-        // no alignments good enough; then write an unaligned record
         let mut t = mem_reg2aln(opt, bns, pac, s.l_seq, query_for_aln.as_ref(), None);
         t.flag |= extra_flag;
-        mem_aln2sam(opt, bns, &mut str_, s, 1, &[t], 0, m);
+        emit_alignments(opt, bns, s, &[t], m);
     } else {
-        let n = aa.len() as i32;
-        for k in 0..aa.len() {
-            mem_aln2sam(opt, bns, &mut str_, s, n, &aa, k as i32, m);
-        }
+        emit_alignments(opt, bns, s, &aa, m);
     }
 
-    // Move the kstring buffer into the String to avoid the as_str().to_owned() clone.
-    // SAFETY: every byte written to `str_` comes from kput* helpers (ASCII) or from FASTQ
-    // sequence/quality, which the SAM/FASTQ formats define as printable ASCII. Skipping the
-    // UTF-8 validation pass shaves ~hundreds of MB of byte scans on a 700K-read run.
-    let mut bytes = str_.s;
-    bytes.truncate(str_.l);
-    s.sam = Some(unsafe { String::from_utf8_unchecked(bytes) });
     // Drain mem_aln_ts and return their cigar/md buffers to the global pools (preserving
     // capacity for next call's mem_reg2aln → bwa_gen_cigar2). XA String is just dropped.
     for aln in aa.drain(..) {
@@ -3517,11 +3493,7 @@ pub fn add_cigar_fields(
     if n_cigar > 0 {
         const MIDSH_LUT: [u8; 5] = *b"MIDSH";
         for &c_op in cigar.iter().take(n_cigar as usize) {
-            let mut c = (c_op & 0xf) as i32;
-            if (opt.flag & 0x200) == 0 && is_alt == 0 && (c == 3 || c == 4) {
-                // use hard clipping for supplementary alignments
-                c = if which != 0 { 4 } else { 3 };
-            }
+            let c = cigar_code(opt, c_op, is_alt, which);
             kputw((c_op >> 4) as i32, str_);
             // c is 0..=4 (CIGAR ops M/I/D/S/H). Const-size LUT for bounds-check elision.
             kputc(
@@ -3535,32 +3507,65 @@ pub fn add_cigar_fields(
     }
 }
 
-/// Format one alignment (`list[which]`) into a SAM record and append it to `str_`.
-///
-/// Sets the SAM flag bits from primary/secondary/supplementary, paired/mate-mapped/strand state;
-/// emits the eleven mandatory fields (QNAME, FLAG, RNAME, POS, MAPQ, CIGAR, mate RNAME/POS/TLEN,
-/// SEQ, QUAL); then the optional `NM:i:`, `MD:Z:`, `AS:i:`, `XS:i:`, `RG:Z:`, `SA:Z:`, `XA:Z:`,
-/// `XR:Z:` and supplementary-alignment tags. Used by both single-end and paired-end SAM output.
-#[doc = "Original function: mem_aln2sam:1592"]
-pub fn mem_aln2sam(
+fn release_sam_input(read: &mut bseq1_t) {
+    if read.alignments.is_none() {
+        read.name = None;
+        read.comment = None;
+        read.seq = None;
+        read.qual = None;
+    }
+}
+
+/// Use the same selected alignments for either SAM or the in-memory API.
+pub(crate) fn emit_alignments(
     opt: &mem_opt_t,
     bns: &bntseq_t,
-    str_: &mut kstring_t,
-    s: &bseq1_t,
-    n: i32,
-    list: &[mem_aln_t],
-    which: i32,
-    m_: Option<&mem_aln_t>,
+    read: &mut bseq1_t,
+    alignments: &[mem_aln_t],
+    mate: Option<&mem_aln_t>,
 ) {
-    fn cigar_end_clip(cigar: u32) -> bool {
-        let op = cigar & 0xf;
-        op == 3 || op == 4
+    if let Some(output) = &mut read.alignments {
+        output.extend(
+            alignments.iter().enumerate().map(|(i, alignment)| {
+                typed_alignment(opt, alignment, i, mate, read.l_seq as usize)
+            }),
+        );
+    } else {
+        let mut sam = kstring_t::default();
+        ks_resize(&mut sam, 512);
+        for which in 0..alignments.len() {
+            mem_aln2sam(
+                opt,
+                bns,
+                &mut sam,
+                read,
+                alignments.len() as i32,
+                alignments,
+                which as i32,
+                mate,
+            );
+        }
+        sam.s.truncate(sam.l);
+        // SAM fields consist of UTF-8 header text and ASCII alignments.
+        read.sam = Some(unsafe { String::from_utf8_unchecked(sam.s) });
     }
+}
 
-    let which_usize = which as usize;
+struct AlignmentCoordinates {
+    flag: i32,
+    rid: i32,
+    pos: i64,
+    is_rev: u32,
+    n_cigar: i32,
+    mate_rid: i32,
+    mate_pos: i64,
+    mate_n_cigar: i32,
+    insert: i64,
+}
+
+fn alignment_coordinates(p_ref: &mem_aln_t, m_: Option<&mem_aln_t>) -> AlignmentCoordinates {
     // Avoid cloning p (cigar/md Vecs + Option<String> XA per call). Track mutated Copy fields in
     // shadow vars; read non-mutated heap fields (cigar, md, XA) directly from list[which_usize].
-    let p_ref = &list[which_usize];
     let mut p_flag = p_ref.flag;
     let mut p_rid = p_ref.rid;
     let mut p_pos = p_ref.pos;
@@ -3597,6 +3602,135 @@ pub fn mem_aln2sam(
     } else {
         0
     };
+
+    let insert = if p_rid == mate_rid && p_n_cigar > 0 && mate_n_cigar > 0 {
+        let p0 = p_pos
+            + if p_is_rev != 0 {
+                i64::from(get_rlen(p_n_cigar, &p_ref.cigar) - 1)
+            } else {
+                0
+            };
+        let p1 = mate_pos
+            + if mate_is_rev != 0 {
+                i64::from(get_rlen(mate_n_cigar, &m_.expect("mate present").cigar) - 1)
+            } else {
+                0
+            };
+        let distance = p1 - p0;
+        distance + distance.signum()
+    } else {
+        0
+    };
+    AlignmentCoordinates {
+        flag: p_flag,
+        rid: p_rid,
+        pos: p_pos,
+        is_rev: p_is_rev,
+        n_cigar: p_n_cigar,
+        mate_rid,
+        mate_pos,
+        mate_n_cigar,
+        insert,
+    }
+}
+
+fn cigar_code(opt: &mem_opt_t, word: u32, alt: u32, which: i32) -> u32 {
+    let code = word & 0xf;
+    if opt.flag & MEM_F_SOFTCLIP == 0 && alt == 0 && matches!(code, 3 | 4) {
+        if which == 0 {
+            3
+        } else {
+            4
+        }
+    } else {
+        code
+    }
+}
+
+fn typed_alignment(
+    opt: &mem_opt_t,
+    aln: &mem_aln_t,
+    which: usize,
+    mate: Option<&mem_aln_t>,
+    read_len: usize,
+) -> crate::mem_api::MemAlignment {
+    let c = alignment_coordinates(aln, mate);
+    let cigar: Vec<_> = aln
+        .cigar
+        .iter()
+        .take(c.n_cigar as usize)
+        .map(|&word| (word & !0xf) | cigar_code(opt, word, aln.is_alt, which as i32))
+        .collect();
+    let mut sequence = 0..read_len;
+    if c.flag & 0x100 != 0 {
+        sequence = 0..0;
+    } else if c.n_cigar > 0 && which != 0 && opt.flag & MEM_F_SOFTCLIP == 0 && aln.is_alt == 0 {
+        let clip = |word: u32| {
+            if matches!(word & 0xf, 3 | 4) {
+                (word >> 4) as usize
+            } else {
+                0
+            }
+        };
+        let mut left = clip(aln.cigar[0]);
+        let mut right = clip(*aln.cigar.last().unwrap());
+        if c.is_rev != 0 {
+            std::mem::swap(&mut left, &mut right);
+        }
+        sequence = left..read_len - right;
+    }
+    crate::mem_api::MemAlignment {
+        flags: ((c.flag & 0xffff) | if c.flag & 0x10000 != 0 { 0x100 } else { 0 }) as u16,
+        reference: usize::try_from(c.rid).ok(),
+        start: if c.rid >= 0 { (c.pos + 1) as usize } else { 0 },
+        mapq: if c.rid >= 0 { aln.mapq } else { 0 },
+        mate_reference: usize::try_from(c.mate_rid).ok(),
+        mate_start: if c.mate_rid >= 0 {
+            (c.mate_pos + 1) as usize
+        } else {
+            0
+        },
+        template_length: c.insert as i32,
+        cigar,
+        sequence,
+    }
+}
+
+/// Format one alignment (`list[which]`) into a SAM record and append it to `str_`.
+///
+/// Sets the SAM flag bits from primary/secondary/supplementary, paired/mate-mapped/strand state;
+/// emits the eleven mandatory fields (QNAME, FLAG, RNAME, POS, MAPQ, CIGAR, mate RNAME/POS/TLEN,
+/// SEQ, QUAL); then the optional `NM:i:`, `MD:Z:`, `AS:i:`, `XS:i:`, `RG:Z:`, `SA:Z:`, `XA:Z:`,
+/// `XR:Z:` and supplementary-alignment tags. Used by both single-end and paired-end SAM output.
+#[doc = "Original function: mem_aln2sam:1592"]
+pub fn mem_aln2sam(
+    opt: &mem_opt_t,
+    bns: &bntseq_t,
+    str_: &mut kstring_t,
+    s: &bseq1_t,
+    n: i32,
+    list: &[mem_aln_t],
+    which: i32,
+    m_: Option<&mem_aln_t>,
+) {
+    fn cigar_end_clip(cigar: u32) -> bool {
+        let op = cigar & 0xf;
+        op == 3 || op == 4
+    }
+
+    let which_usize = which as usize;
+    let p_ref = &list[which_usize];
+    let AlignmentCoordinates {
+        flag: p_flag,
+        rid: p_rid,
+        pos: p_pos,
+        is_rev: p_is_rev,
+        n_cigar: p_n_cigar,
+        mate_rid,
+        mate_pos,
+        mate_n_cigar,
+        insert,
+    } = alignment_coordinates(p_ref, m_);
 
     // print up to CIGAR
     let qname = s.name.as_deref().expect("read name missing");
@@ -3642,38 +3776,7 @@ pub fn mem_aln2sam(
             kputc(i32::from(b'\t'), str_);
             kputl(mate_pos + 1, str_);
             kputc(i32::from(b'\t'), str_);
-            if p_rid == mate_rid {
-                let p0 = p_pos
-                    + if p_is_rev != 0 && p_n_cigar > 0 {
-                        i64::from(get_rlen(p_n_cigar, &p_ref.cigar) - 1)
-                    } else {
-                        0
-                    };
-                // Note: when mate_n_cigar was zeroed by the mutation path, mate.cigar isn't read
-                // (the n_cigar==0 branch below catches it). Otherwise the original mate.cigar is
-                // intact from m_.
-                let p1 = mate_pos
-                    + if mate_is_rev != 0 && mate_n_cigar > 0 {
-                        i64::from(get_rlen(mate_n_cigar, &m_.expect("mate present").cigar) - 1)
-                    } else {
-                        0
-                    };
-                if mate_n_cigar == 0 || p_n_cigar == 0 {
-                    kputc(i32::from(b'0'), str_);
-                } else {
-                    let tlen = -(p0 - p1
-                        + if p0 > p1 {
-                            1
-                        } else if p0 < p1 {
-                            -1
-                        } else {
-                            0
-                        });
-                    kputl(tlen, str_);
-                }
-            } else {
-                kputc(i32::from(b'0'), str_);
-            }
+            kputl(insert, str_);
         } else {
             kputsn(b"*\t0\t0", 5, str_);
         }

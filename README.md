@@ -91,6 +91,11 @@ Use `MemAligner::from_fasta` with a buffered FASTA source to build the reference
 index in memory. Apply `set_intra_contig_preset` for the CLI's `-x intractg`
 scoring and use `batch_bases` to match its default paired-end batch size.
 
+Use `align_pairs_records` to consume core alignment fields without generating
+SAM text. Each result owns its read and hits. `write_read` decodes the aligned
+bases and numeric quality scores into reusable buffers. Use the SAM methods
+when you need auxiliary tags.
+
 Load an existing `bwa-mem2` index once, then align paired reads in batches:
 
 ```rust

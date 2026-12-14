@@ -23,6 +23,73 @@ pub struct MemReadPair<'a> {
     pub q2: &'a [u8],
 }
 
+/// Alignment fields needed for pileup, using the reference dictionary order.
+#[derive(Clone, Debug)]
+pub struct MemAlignment {
+    pub flags: u16,
+    pub reference: Option<usize>,
+    /// One-based alignment start, or zero when absent.
+    pub start: usize,
+    pub mapq: u32,
+    pub mate_reference: Option<usize>,
+    pub mate_start: usize,
+    pub template_length: i32,
+    /// Length in the high bits and operation in the low four bits (M, I, D, S, H).
+    pub cigar: Vec<u32>,
+    pub(crate) sequence: std::ops::Range<usize>,
+}
+
+impl MemAlignment {
+    pub fn sequence_len(&self) -> usize {
+        self.sequence.len()
+    }
+}
+
+/// One input read and its alignments. Sequence storage is shared by its hits.
+pub struct MemAlignedRead {
+    read: bseq1_t,
+}
+
+impl MemAlignedRead {
+    pub fn name(&self) -> &str {
+        self.read.name.as_deref().unwrap_or_default()
+    }
+
+    pub fn alignments(&self) -> &[MemAlignment] {
+        self.read.alignments.as_deref().unwrap_or_default()
+    }
+
+    /// Decode the aligned sequence and numeric Phred scores into caller-owned scratch.
+    /// The alignment must come from this read.
+    pub fn write_read(
+        &self,
+        alignment: &MemAlignment,
+        bases: &mut Vec<u8>,
+        qualities: &mut Vec<u8>,
+    ) {
+        bases.clear();
+        qualities.clear();
+        if alignment.sequence.is_empty() {
+            return;
+        }
+        let sequence = crate::bwa_mem2::bwamem::nt4_cow(&self.read);
+        let seq = &sequence[alignment.sequence.clone()];
+        let qual = &self.read.qual.as_deref().unwrap_or_default().as_bytes();
+        let qual = qual.get(alignment.sequence.clone()).unwrap_or_default();
+        if alignment.flags & 0x10 == 0 {
+            bases.extend(seq.iter().map(|&base| b"ACGTN"[usize::from(base.min(4))]));
+            qualities.extend(qual.iter().map(|&score| score.wrapping_sub(33)));
+        } else {
+            bases.extend(
+                seq.iter()
+                    .rev()
+                    .map(|&base| b"TGCAN"[usize::from(base.min(4))]),
+            );
+            qualities.extend(qual.iter().rev().map(|&score| score.wrapping_sub(33)));
+        }
+    }
+}
+
 pub struct MemAligner {
     opt: mem_opt_t,
     worker: worker_t,
@@ -192,22 +259,7 @@ impl MemAligner {
             return Ok(Vec::new());
         }
 
-        let mut seqs = Vec::with_capacity(pairs.len() * 2);
-        for pair in pairs {
-            seqs.push(make_bseq(
-                i32::try_from(seqs.len()).map_err(|_| "too many reads in batch".to_string())?,
-                pair.name,
-                pair.r1,
-                pair.q1,
-            )?);
-            seqs.push(make_bseq(
-                i32::try_from(seqs.len()).map_err(|_| "too many reads in batch".to_string())?,
-                pair.name,
-                pair.r2,
-                pair.q2,
-            )?);
-        }
-
+        let seqs = prepare_pairs(pairs)?;
         let n = i32::try_from(seqs.len()).map_err(|_| "too many reads in batch".to_string())?;
         let mut batch = ktp_data_t {
             n_seqs: n,
@@ -238,6 +290,48 @@ impl MemAligner {
         self.n_processed += i64::from(n);
 
         Ok(batch.sam_lines)
+    }
+
+    /// Return the aligned reads in input order without constructing SAM text.
+    /// Each hit includes the core fields for pileup. SAM auxiliary tags are omitted.
+    pub fn align_pairs_records(
+        &mut self,
+        pairs: &[MemReadPair<'_>],
+    ) -> Result<Vec<MemAlignedRead>> {
+        use crate::bwa_mem2::{bwamem::mem_process_seqs, fastmap::MEM_F_SMARTPE};
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut seqs = prepare_pairs(pairs)?;
+        for read in &mut seqs {
+            read.alignments = Some(Vec::new());
+        }
+        let n = i32::try_from(seqs.len()).map_err(|_| "too many reads in batch".to_string())?;
+        let mut opt = self.opt.clone();
+        if opt.flag & MEM_F_SMARTPE != 0 {
+            opt.flag |= MEM_F_PE;
+        }
+        let process = || {
+            mem_process_seqs(
+                &mut opt,
+                self.n_processed,
+                n,
+                &mut seqs,
+                None,
+                &mut self.worker,
+            );
+        };
+        if let Some(pool) = &self.rayon_pool {
+            pool.install(|| with_current_rayon_pool(process));
+        } else {
+            let mut process = process;
+            process();
+        }
+        self.n_processed += i64::from(n);
+        Ok(seqs
+            .into_iter()
+            .map(|read| MemAlignedRead { read })
+            .collect())
     }
 
     /// User-approved deviation from CCC: this library callback API exposes generated SAM
@@ -300,6 +394,26 @@ impl Drop for MemAligner {
     }
 }
 
+fn prepare_pairs(pairs: &[MemReadPair<'_>]) -> Result<Vec<bseq1_t>> {
+    let mut seqs = Vec::with_capacity(pairs.len() * 2);
+    for pair in pairs {
+        seqs.push(make_bseq(
+            i32::try_from(seqs.len()).map_err(|_| "too many reads in batch".to_string())?,
+            pair.name,
+            pair.r1,
+            pair.q1,
+        )?);
+        seqs.push(make_bseq(
+            i32::try_from(seqs.len()).map_err(|_| "too many reads in batch".to_string())?,
+            pair.name,
+            pair.r2,
+            pair.q2,
+        )?);
+    }
+
+    Ok(seqs)
+}
+
 /// User-approved deviation from CCC: construct translated `bseq1_t` records from in-memory
 /// library inputs instead of the original FASTQ reader path.
 fn make_bseq(id: i32, name: &str, seq: &[u8], qual: &[u8]) -> Result<bseq1_t> {
@@ -323,6 +437,7 @@ fn make_bseq(id: i32, name: &str, seq: &[u8], qual: &[u8]) -> Result<bseq1_t> {
         seq: Some(seq.to_string()),
         qual: Some(qual.to_string()),
         sam: None,
+        alignments: None,
     })
 }
 
@@ -620,6 +735,100 @@ mod tests {
             .expect("system time")
             .as_nanos();
         std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos))
+    }
+
+    #[test]
+    fn typed_alignments_match_sam_core_fields() {
+        let reference = deterministic_reference(1200);
+        let fasta = format!(">chr1\n{reference}\n");
+        let fasta = fasta.as_bytes();
+        let mut sam_aligner = MemAligner::from_fasta(fasta, 1).unwrap();
+        let mut typed_aligner = MemAligner::from_fasta(fasta, 1).unwrap();
+        let reverse: Vec<_> = reference.as_bytes()[310..390]
+            .iter()
+            .rev()
+            .map(|base| match base {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                _ => b'A',
+            })
+            .collect();
+        let quality: Vec<_> = (0..80).map(|i| 33 + i % 45).collect();
+        let pairs = [
+            MemReadPair {
+                name: "mapped",
+                r1: &reference.as_bytes()[100..180],
+                r2: &reverse,
+                q1: &quality,
+                q2: &quality,
+            },
+            MemReadPair {
+                name: "mate-unmapped",
+                r1: &reference.as_bytes()[100..180],
+                r2: &[b'N'; 80],
+                q1: &quality,
+                q2: &quality,
+            },
+        ];
+        let sam = sam_aligner.align_pairs(&pairs).unwrap();
+        let typed = typed_aligner.align_pairs_records(&pairs).unwrap();
+        assert_eq!(typed.len(), sam.len());
+        let mut bases = Vec::new();
+        let mut qualities = Vec::new();
+        let mut flags_seen = 0;
+        for (read, text) in typed.iter().zip(sam) {
+            assert_eq!(read.alignments().len(), text.lines().count());
+            for (record, line) in read.alignments().iter().zip(text.lines()) {
+                let fields: Vec<_> = line.split('\t').collect();
+                assert_eq!(read.name(), fields[0]);
+                assert_eq!(record.flags, fields[1].parse::<u16>().unwrap());
+                flags_seen |= record.flags;
+                assert_eq!(record.reference, (fields[2] == "chr1").then_some(0));
+                assert_eq!(record.start, fields[3].parse::<usize>().unwrap());
+                assert_eq!(record.mapq, fields[4].parse::<u32>().unwrap());
+                let cigar = record
+                    .cigar
+                    .iter()
+                    .map(|&word| {
+                        format!(
+                            "{}{}",
+                            word >> 4,
+                            char::from(b"MIDSH"[(word & 15) as usize])
+                        )
+                    })
+                    .collect::<String>();
+                assert_eq!(if cigar.is_empty() { "*" } else { &cigar }, fields[5]);
+                assert_eq!(
+                    record.mate_reference,
+                    matches!(fields[6], "=" | "chr1").then_some(0)
+                );
+                assert_eq!(record.mate_start, fields[7].parse::<usize>().unwrap());
+                assert_eq!(record.template_length, fields[8].parse::<i32>().unwrap());
+                read.write_read(record, &mut bases, &mut qualities);
+                assert_eq!(
+                    if bases.is_empty() {
+                        b"*".as_slice()
+                    } else {
+                        bases.as_slice()
+                    },
+                    fields[9].as_bytes()
+                );
+                assert_eq!(
+                    qualities,
+                    fields[10]
+                        .bytes()
+                        .filter(|_| fields[10] != "*")
+                        .map(|q| q - 33)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        assert_eq!(
+            flags_seen & 0x14,
+            0x14,
+            "expected reverse and unmapped test hits"
+        );
     }
 
     fn deterministic_reference(len: usize) -> String {

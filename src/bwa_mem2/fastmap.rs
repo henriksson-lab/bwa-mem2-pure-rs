@@ -72,7 +72,7 @@ const MEM_F_NO_MULTI: i32 = 0x10;
 const MEM_F_NO_RESCUE: i32 = 0x20;
 const MEM_F_REF_HDR: i32 = 0x100;
 const MEM_F_SOFTCLIP: i32 = 0x200;
-const MEM_F_SMARTPE: i32 = 0x400;
+pub(crate) const MEM_F_SMARTPE: i32 = 0x400;
 const MEM_F_PRIMARY5: i32 = 0x800;
 const MEM_F_KEEP_SUPP_MAPQ: i32 = 0x1000;
 

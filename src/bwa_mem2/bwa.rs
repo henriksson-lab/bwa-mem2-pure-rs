@@ -27,6 +27,8 @@ pub struct bseq1_t {
     pub seq: Option<String>,
     pub qual: Option<String>,
     pub sam: Option<String>,
+    #[doc(hidden)]
+    pub alignments: Option<Vec<crate::mem_api::MemAlignment>>,
 }
 
 #[doc = "Original struct: bwaidx_t (bwa-mem2/src/bwa.h)"]

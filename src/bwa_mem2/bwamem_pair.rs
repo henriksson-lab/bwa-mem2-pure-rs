@@ -11,12 +11,11 @@ use crate::bwa_mem2::bandedswa::SeqPair;
 use crate::bwa_mem2::bntseq::bntseq_t;
 use crate::bwa_mem2::bwa::bseq1_t;
 use crate::bwa_mem2::bwamem::{
-    mem_aln2sam, mem_aln_t, mem_alnreg_t, mem_alnreg_v, mem_approx_mapq_se, mem_cache,
+    emit_alignments, mem_aln_t, mem_alnreg_t, mem_alnreg_v, mem_approx_mapq_se, mem_cache,
     mem_mark_primary_se, mem_opt_t, mem_pestat_t, mem_reg2aln, mem_reg2sam, mem_reorder_primary5,
     mem_sort_dedup_patch, nt4_cow, query_string_for_aln,
 };
 use crate::bwa_mem2::bwamem_extra::mem_gen_alt;
-use crate::bwa_mem2::kstring::kstring_t;
 use crate::bwa_mem2::ksw::{ksw_align2, kswr_t, KSW_XBYTE, KSW_XSTART, KSW_XSTOP, KSW_XSUBO};
 use crate::bwa_mem2::kswv::kswv;
 use crate::bwa_mem2::utils::{hash_64, pair64_t};
@@ -36,20 +35,6 @@ const MEM_F_PRIMARY5: i32 = 0x800;
 #[inline]
 fn max_matesw_rescue_limit(opt: &mem_opt_t) -> usize {
     opt.max_matesw.max(0) as usize
-}
-
-#[inline]
-fn take_kstring_boxed(str_: &mut kstring_t) -> String {
-    let mut bytes = std::mem::take(&mut str_.s);
-    bytes.truncate(str_.l);
-    str_.l = 0;
-    str_.m = 0;
-    // SAFETY: every byte in `str_` was written by kput*/ksprintf helpers (ASCII output) or by
-    // FASTQ sequence/quality bytes which the formats define as printable ASCII. Skipping the
-    // O(n) UTF-8 validation pass eliminates ~hundreds of MB of byte scans on a 700K-read run.
-    // Skip into_boxed_str() too — keeps Vec<u8> capacity (no shrink-to-fit alloc/memcpy per
-    // SAM record). The .as_deref()/.as_str() readers downstream work uniformly with String.
-    unsafe { String::from_utf8_unchecked(bytes) }
 }
 
 fn debug_trace_read(name: Option<&str>) -> bool {
@@ -616,8 +601,6 @@ pub fn mem_sam_pe(
     let mut extra_flag = 1_i32;
     let mut n_pri = [0_i32; 2];
     // Pre-size for two SAM lines (~1KB) — typical paired-end SAM record pair fits without growth.
-    let mut str_ = kstring_t::default();
-    crate::bwa_mem2::kstring::ks_resize(&mut str_, 1024);
     let mut h: [mem_aln_t; 2] = std::array::from_fn(|_| mem_aln_t::default());
     let mut g: [mem_aln_t; 2] = std::array::from_fn(|_| mem_aln_t::default());
     let mut aa: [Vec<mem_aln_t>; 2] = [Vec::new(), Vec::new()];
@@ -902,34 +885,8 @@ pub fn mem_sam_pe(
                     }
                 }
 
-                // write SAM: read1 hits, then read2 hits — each record carries the mate's primary
-                // aln in `m` so flag/insert-size/MRNM fields can be filled
-                for i in 0..aa[0].len() {
-                    mem_aln2sam(
-                        opt,
-                        bns,
-                        &mut str_,
-                        &s[0],
-                        aa[0].len() as i32,
-                        &aa[0],
-                        i as i32,
-                        aa[1].first(),
-                    );
-                }
-                s[0].sam = Some(take_kstring_boxed(&mut str_));
-                for i in 0..aa[1].len() {
-                    mem_aln2sam(
-                        opt,
-                        bns,
-                        &mut str_,
-                        &s[1],
-                        aa[1].len() as i32,
-                        &aa[1],
-                        i as i32,
-                        aa[0].first(),
-                    );
-                }
-                s[1].sam = Some(take_kstring_boxed(&mut str_));
+                emit_alignments(opt, bns, &mut s[0], &aa[0], aa[1].first());
+                emit_alignments(opt, bns, &mut s[1], &aa[1], aa[0].first());
                 assert_eq!(s[0].name, s[1].name, "paired reads have different names");
                 drain_pe_aln_pools(&mut h, &mut g, &mut aa);
                 return n;
@@ -1236,8 +1193,6 @@ pub fn mem_sam_pe_batch_post(
     let mut extra_flag = 1_i32;
     let mut n_pri = [0_i32; 2];
     // Pre-size for two SAM lines (~1KB) — typical paired-end SAM record pair fits without growth.
-    let mut str_ = kstring_t::default();
-    crate::bwa_mem2::kstring::ks_resize(&mut str_, 1024);
     let mut h: [mem_aln_t; 2] = std::array::from_fn(|_| mem_aln_t::default());
     let mut g: [mem_aln_t; 2] = std::array::from_fn(|_| mem_aln_t::default());
     let mut aa: [Vec<mem_aln_t>; 2] = [Vec::new(), Vec::new()];
@@ -1531,34 +1486,8 @@ pub fn mem_sam_pe_batch_post(
                     }
                 }
 
-                // write SAM: read1 hits, then read2 hits — each record carries the mate's primary
-                // aln in `m` so flag/insert-size/MRNM fields can be filled
-                for i in 0..aa[0].len() {
-                    mem_aln2sam(
-                        opt,
-                        bns,
-                        &mut str_,
-                        &s[0],
-                        aa[0].len() as i32,
-                        &aa[0],
-                        i as i32,
-                        aa[1].first(),
-                    );
-                }
-                s[0].sam = Some(take_kstring_boxed(&mut str_));
-                for i in 0..aa[1].len() {
-                    mem_aln2sam(
-                        opt,
-                        bns,
-                        &mut str_,
-                        &s[1],
-                        aa[1].len() as i32,
-                        &aa[1],
-                        i as i32,
-                        aa[0].first(),
-                    );
-                }
-                s[1].sam = Some(take_kstring_boxed(&mut str_));
+                emit_alignments(opt, bns, &mut s[0], &aa[0], aa[1].first());
+                emit_alignments(opt, bns, &mut s[1], &aa[1], aa[0].first());
                 assert_eq!(s[0].name, s[1].name, "paired reads have different names");
                 drain_pe_aln_pools(&mut h, &mut g, &mut aa);
                 return n;
