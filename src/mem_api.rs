@@ -185,36 +185,11 @@ impl MemAligner {
         Ok(out)
     }
 
+    /// Return the alignment engine's owned SAM buffers for this batch.
+    /// Each element can contain several SAM records for one read.
     pub fn align_pairs(&mut self, pairs: &[MemReadPair<'_>]) -> Result<Vec<String>> {
-        let mut sam = Vec::new();
-        self.align_pairs_into(pairs, |line| {
-            sam.push(line.to_owned());
-            Ok(())
-        })?;
-        Ok(sam)
-    }
-
-    /// User-approved deviation from CCC: this library callback API exposes generated SAM
-    /// records without materializing a Vec, while leaving the translated core unchanged.
-    pub fn align_pairs_into<F>(&mut self, pairs: &[MemReadPair<'_>], mut sink: F) -> Result<()>
-    where
-        F: FnMut(&str) -> Result<()>,
-    {
-        self.align_pairs_into_indexed(pairs, |_pair_index, line| sink(line))
-    }
-
-    /// User-approved deviation from CCC: the callback includes the input pair index so callers can
-    /// keep metadata out of QNAMEs and recover one-read-to-many-output associations explicitly.
-    pub fn align_pairs_into_indexed<F>(
-        &mut self,
-        pairs: &[MemReadPair<'_>],
-        mut sink: F,
-    ) -> Result<()>
-    where
-        F: FnMut(usize, &str) -> Result<()>,
-    {
         if pairs.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let mut seqs = Vec::with_capacity(pairs.len() * 2);
@@ -262,7 +237,29 @@ impl MemAligner {
         }
         self.n_processed += i64::from(n);
 
-        for (read_index, line) in batch.sam_lines.drain(..).enumerate() {
+        Ok(batch.sam_lines)
+    }
+
+    /// User-approved deviation from CCC: this library callback API exposes generated SAM
+    /// records without materializing a Vec, while leaving the translated core unchanged.
+    pub fn align_pairs_into<F>(&mut self, pairs: &[MemReadPair<'_>], mut sink: F) -> Result<()>
+    where
+        F: FnMut(&str) -> Result<()>,
+    {
+        self.align_pairs_into_indexed(pairs, |_pair_index, line| sink(line))
+    }
+
+    /// User-approved deviation from CCC: the callback includes the input pair index so callers can
+    /// keep metadata out of QNAMEs and recover one-read-to-many-output associations explicitly.
+    pub fn align_pairs_into_indexed<F>(
+        &mut self,
+        pairs: &[MemReadPair<'_>],
+        mut sink: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, &str) -> Result<()>,
+    {
+        for (read_index, line) in self.align_pairs(pairs)?.into_iter().enumerate() {
             sink(read_index / 2, &line)?;
         }
         Ok(())
