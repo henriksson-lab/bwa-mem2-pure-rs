@@ -16,7 +16,7 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - macos-latest
+          - macos-15-intel
           - windows-latest
 
     steps:
@@ -41,3 +41,10 @@ jobs:
 
       - name: Build release binary
         run: cargo build --features cli --release --bin bwa-mem2-rs
+
+
+      - name: Check Apple Silicon
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo check --features cli --all-targets --target aarch64-apple-darwin
