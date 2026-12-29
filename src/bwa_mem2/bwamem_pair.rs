@@ -584,17 +584,15 @@ fn mem_pair_inner(
 
     // loop through read number: pack each candidate's (rid, fwd-strand pos) into x and
     // (score, idx, strand-of-rb, read-side r) into y
+    let mut good_alt = [false; 2];
     for r in 0..2_usize {
         // As in `mem_reg2sam`, hits below `-T` are not reported instead of one on an ALT contig.
-        // Upstream makes pairs of them.
-        let good_alt = a[r].a[n_pri[r] as usize..a[r].n]
+        // Upstream reports pairs of them.
+        good_alt[r] = a[r].a[n_pri[r] as usize..a[r].n]
             .iter()
             .any(|p| p.score >= opt.T && p.secondary < 0);
         for i in 0..(n_pri[r] as usize) {
             let e = &a[r].a[i];
-            if good_alt && e.score < opt.T {
-                continue;
-            }
             // forward position
             let mut x = if e.rb < l_pac {
                 e.rb
@@ -681,20 +679,31 @@ fn mem_pair_inner(
         tmp = tmp.max(opt.o_del + opt.e_del);
         tmp = tmp.max(opt.o_ins + opt.e_ins);
         u.sort_by(|lhs, rhs| lhs.x.cmp(&rhs.x).then(lhs.y.cmp(&rhs.y)));
-        let best = *u.last().expect("best pair");
+        // Pairs with a hit that is not reported only count as the runner-up.
+        let reported = |p: &&pair64_t| {
+            [p.y >> 32, p.y & 0xffff_ffff].iter().all(|&i| {
+                let y = v[i as usize].y;
+                !good_alt[(y & 1) as usize] || (y >> 32) as i32 >= opt.T
+            })
+        };
+        let Some(at) = u.iter().rposition(|p| reported(&p)) else {
+            (*sub, *n_sub) = (0, 0);
+            return 0;
+        };
+        let best = u.remove(at);
         let i = (best.y >> 32) as usize;
         let k = (best.y as u32) as usize;
         // index of the best pair (per read side)
         z[(v[i].y & 1) as usize] = ((v[i].y >> 2) & 0x3fff_ffff) as i32;
         z[(v[k].y & 1) as usize] = ((v[k].y >> 2) & 0x3fff_ffff) as i32;
         let ret = (best.x >> 32) as i32;
-        *sub = if u.len() > 1 {
-            (u[u.len() - 2].x >> 32) as i32
+        *sub = if !u.is_empty() {
+            (u[u.len() - 1].x >> 32) as i32
         } else {
             0
         };
         *n_sub = 0;
-        for pair in u.iter().rev().skip(1) {
+        for pair in u.iter() {
             if *sub - (pair.x >> 32) as i32 <= tmp {
                 *n_sub += 1;
             }
@@ -2477,11 +2486,13 @@ mod tests {
                 &mut z,
                 n,
             );
-            z
+            (z, sub > 0, n_sub)
         };
         let (good, weak) = (hit(0, 90, opt.T), hit(0, 200, opt.T - 1));
-        assert_eq!(pair(vec![good, weak]), [1, 0]);
-        assert_eq!(pair(vec![good, weak, hit(1, 1500, 100)]), [0, 0]);
+        assert_eq!(pair(vec![good, weak]), ([1, 0], true, 1));
+        // It still counts for the MAPQ.
+        let alt = hit(1, 1500, 100);
+        assert_eq!(pair(vec![good, weak, alt]), ([0, 0], true, 1));
     }
 
     #[test]
