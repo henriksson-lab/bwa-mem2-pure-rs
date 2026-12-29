@@ -70,6 +70,8 @@ happen for noisy long reads: extension stops at a band of 2 times `-w`, the fina
 
 ## Input and options
 
+- `mem -o` with one of the inputs, and `index` with a reference that is named like one of the index
+  files, are errors. Upstream destroys the file.
 - Malformed FASTA/FASTQ records, truncated or damaged gzip files, quality strings of the wrong
   length and characters outside of `!` to `~` in them are errors. Upstream stops as if the file had
   ended, or resynchronizes inside of the record, and mostly exits with 0.

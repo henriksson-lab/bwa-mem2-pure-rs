@@ -67,6 +67,9 @@ pub fn bwa_index(argv: &[String]) -> i32 {
     }
 }
 
+/// The files of an index, by what follows the prefix.
+pub(crate) const INDEX_SUFFIXES: [&str; 5] = ["0123", "amb", "ann", "bwt.2bit.64", "pac"];
+
 /// Pack the FASTA at `fa` into the `<prefix>.pac`/`.ann`/`.amb` triplet and
 /// then build the FM-index over it (writing `<prefix>.bwt.2bit.64` and the
 /// other index files). Mirrors `bwa_idx_build` in
@@ -79,6 +82,9 @@ pub fn bwa_index(argv: &[String]) -> i32 {
 pub fn bwa_idx_build(fa: &str, prefix: &str) -> Result<()> {
     // Nucleotide indexing: pack the FASTA into a .pac/.ann/.amb triplet, then
     // build the FM-index over it.
+    for suffix in INDEX_SUFFIXES {
+        crate::input::check_output(&format!("{prefix}.{suffix}"), &[fa])?;
+    }
     let reader = crate::input::open(fa)?;
     // Unless it ends normally, this must not leave files of an older index next to the new ones.
     // They are emptied, since the directory may not be writable, or they may be links.
@@ -119,9 +125,26 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("clock before epoch")
             .as_nanos();
-        dir.push(format!("bwa_mem2_rs_bwtindex_{nanos}"));
+        // The clock can be too coarse to tell tests apart that run at the same time.
+        let thread = std::thread::current().id();
+        dir.push(format!("bwa_mem2_rs_bwtindex_{nanos}_{thread:?}"));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    /// Upstream empties the input in some of these cases.
+    #[test]
+    fn the_reference_is_not_overwritten() {
+        let dir = temp_dir();
+        let prefix = dir.join("y").to_str().unwrap().to_string();
+        for suffix in super::INDEX_SUFFIXES {
+            let fasta = format!("{prefix}.{suffix}");
+            fs::write(&fasta, b">a\nACGT\n").unwrap();
+            assert!(bwa_idx_build(&fasta, &prefix).is_err(), "{suffix}");
+            assert_eq!(fs::read(&fasta).unwrap(), b">a\nACGT\n");
+            fs::remove_file(&fasta).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

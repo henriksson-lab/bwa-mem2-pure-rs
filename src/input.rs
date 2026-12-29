@@ -57,6 +57,23 @@ fn is_pipe(_path: &str) -> bool {
     false
 }
 
+/// An output must not be one of the files that are still to be read.
+///
+/// Upstream empties such a file.
+pub(crate) fn check_output(output: &str, inputs: &[&str]) -> Result<()> {
+    let regular_file = |path: &str| std::fs::canonicalize(path).ok().filter(|p| p.is_file());
+    if let Some(file) = regular_file(output) {
+        for input in inputs {
+            if regular_file(input).as_ref() == Some(&file) {
+                return Err(Error::InvalidOption(format!(
+                    "writing to `{output}` would destroy the input `{input}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Open `path` and decompress if needed.
 pub(crate) fn open(path: &str) -> Result<InputReader> {
     open_raw(path)?.decompress()
@@ -65,8 +82,9 @@ pub(crate) fn open(path: &str) -> Result<InputReader> {
 /// Open `path`, which may also be `-` for stdin or an http(s) URL.
 ///
 /// Named pipes are not opened yet, since that and the first read can take as long as the program
-/// at the other end likes. Neither are URLs, as a server may not wait for the first read. Two inputs must both be open before the first is read: the program may
-/// wait for that before it writes.
+/// at the other end likes. Neither are URLs, as a server may not wait for the first read.
+/// Two inputs must both be open before the first is read: the program may wait for that before it
+/// writes.
 pub(crate) fn open_raw(path: &str) -> Result<RawInput> {
     let fail = |e| Error::io(format!("fail to open file `{path}`"), e);
     let raw: Option<Box<dyn Read + Send>> = if path == "-"

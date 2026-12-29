@@ -766,7 +766,12 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system time")
             .as_nanos();
-        std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos))
+        // The clock can be too coarse to tell tests apart that run at the same time.
+        let thread = std::thread::current().id();
+        std::env::temp_dir().join(format!(
+            "{prefix}_{}_{nanos}_{thread:?}",
+            std::process::id()
+        ))
     }
 
     #[test]

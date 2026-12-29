@@ -1073,6 +1073,14 @@ fn run_mem(cli: &MemCli) -> Result<()> {
         }
         None => None,
     };
+    if let Some(output) = cli.output.as_deref() {
+        let index = crate::bwa_mem2::bwtindex::INDEX_SUFFIXES
+            .map(|suffix| format!("{}.{suffix}", cli.idxbase));
+        let mut inputs = vec![cli.in1.as_str()];
+        inputs.extend(cli.in2.as_deref());
+        inputs.extend(index.iter().map(String::as_str));
+        crate::input::check_output(output, &inputs)?;
+    }
     let mut out: Box<dyn Write + Send> = match cli.output.as_deref() {
         Some(path) => Box::new(
             File::create(path).map_err(|e| Error::io(format!("fail to open file `{path}`"), e))?,
@@ -1947,6 +1955,19 @@ mod tests {
         ];
         assert_eq!(run_main_mem(&argv), 1);
         assert!(!out.exists() || fs::read_to_string(&out).expect("sam").is_empty());
+
+        // Upstream empties the reads or the index if they are also the output.
+        let reads = dir.join("reads.fq");
+        fs::write(&reads, b"@r\nACGT\n+\nIIII\n").expect("write reads");
+        for name in ["reads.fq", "ref.pac"] {
+            let output = dir.join(name);
+            let before = fs::read(&output).expect("input");
+            let args = [&output, &prefix, &reads].map(|p| p.to_str().expect("utf8").to_string());
+            let mut argv = vec!["mem".to_string(), "-o".to_string()];
+            argv.extend(args);
+            assert_eq!(run_main_mem(&argv), 1);
+            assert_eq!(fs::read(&output).expect("input"), before);
+        }
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 

@@ -41,10 +41,11 @@ jobs:
         run: cargo test --features cli --all-targets --no-run
 
       - name: Run tests
+        run: cargo test --features cli
+
+      - name: Run tests with validateinput
         if: runner.os == 'Linux'
-        run: |
-          cargo test --features cli
-          cargo test --features cli,validateinput index
+        run: cargo test --features cli,validateinput index
 
       # Every level must give the same output.
       - name: Run tests with less vector instructions
