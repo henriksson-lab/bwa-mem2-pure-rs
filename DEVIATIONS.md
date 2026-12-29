@@ -3,8 +3,9 @@
 Reference: upstream commit `97978f950c3a` (`v2.3-1-g97978f9`), the latest one as of this writing.
 
 For valid input and default options the index files are byte-identical to upstream, and so is the
-SAM output on real data. Few of the cases below can occur with default options. `scripts/conformance-bwa.sh` and `scripts/conformance-index-matrix.sh` check this. The
-cases below differ on purpose.
+SAM output on real data. `scripts/conformance-bwa.sh` and `scripts/conformance-index-matrix.sh`
+check this. The cases below differ on purpose. Few of them can occur with default options, except on
+references with ALT contigs (an `.alt` file).
 
 ## Upstream bugs that change alignments
 

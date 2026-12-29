@@ -2519,6 +2519,13 @@ pub fn mem_kernel1_core(
     for chn in chain_ar.iter_mut().take(nseq as usize) {
         // chn.n is usize, fits in i32 for chain counts.
         chn.n = mem_chain_flt(opt, chn.n as i32, &mut chn.a, tid) as usize;
+        // The chains of all reads are kept until the next stage, but often only few are left here.
+        // Upstream keeps the room for all of them.
+        if chn.a.capacity() > 2 * chn.a.len() {
+            let mut chains = Vec::with_capacity(chn.a.len());
+            chains.append(&mut chn.a);
+            chn.a = chains;
+        }
         chn.m = chn.a.len();
     }
     let bns = fmi.base.idx.bns.as_ref().expect("loaded bns");

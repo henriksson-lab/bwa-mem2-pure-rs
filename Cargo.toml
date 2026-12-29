@@ -1,12 +1,12 @@
 [package]
 name = "bwa-mem2-pure-rs"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 autobins = false
 description = "Faithful Rust translation of bwa-mem2 for Burrows-Wheeler based sequence alignment"
 readme = "README.md"
-repository = "https://github.com/henriksson-lab/bwa-mem2-rs"
+repository = "https://github.com/henriksson-lab/bwa-mem2-pure-rs"
 license = "MIT"
 keywords = ["bioinformatics", "alignment", "bwa", "sequencing"]
 categories = ["science"]

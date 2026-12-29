@@ -2,6 +2,12 @@
 
 A faithful Rust translation of `bwa-mem2`
 
+* 2026-12-29: Version 0.3.0, hardened after 15 rounds of audits:
+  * Errors are returned instead of ending the process, and damaged input is reported
+  * The binary picks the vector instructions of the CPU at run time
+  * Upstream bugs are no longer reproduced, see [DEVIATIONS.md](DEVIATIONS.md). This changes a few records, mostly rescued mates at the ends of contigs, and pairs on references with an `.alt` file such as hg38
+  * The API has changed: only `mem_api`, `output` and the error type are public
+  * The tests also run on Windows, macOS and ARM
 * 2026-09-25: Optimization of load time; now faster than original
 * 2026-08-01: Further unix-isms removed. CI added
 * 2026-07-02: Safer API for programs integrating bwa-mem2 algorithm, and bug fix to unsafe memory handling. Benchmark updated
@@ -80,7 +86,7 @@ Add the crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-bwa-mem2-pure-rs = "0.2"
+bwa-mem2-pure-rs = "0.3"
 ```
 
 Use `MemAligner::from_fasta` with a buffered FASTA source to build the reference
@@ -148,34 +154,22 @@ Original benchmark baseline: vendored upstream BWA-MEM2 from
 `https://github.com/bwa-mem2/bwa-mem2`, commit `97978f950c3a`
 (`v2.3-1-g97978f9`).
 
-### 2026-07-14 Overnight Rerun
+### Version 0.3.0, 2026-12-29
 
-The current benchmark audit reran the available paired-end mapping cases with
-three repeats each, using `scripts/benchmark-median-real-data.sh` and comparing
-SAM bodies against the vendored C++ binary. The HOVD index-construction
-benchmark could not be rerun because its documented source FASTA
-`/husky/henriksson/atrandi/kraken_ref/hovd/rep2/HOVD-geneseqences.fasta` was
-not present locally.
+CPU time (user and system) and peak memory, as medians of 3 to 7 runs that alternate between Rust and
+`bwa-mem2.avx512bw`, on an Intel Xeon Gold 6138. Other jobs were running on the machine, and runs of
+the same program differ by 10 to 20%, so small differences mean nothing. The output is identical in
+all cases.
 
-```bash
-OUT_DIR=/tmp/pres_rustification_bwa_median \
-TMPDIR=/tmp/pres_rustification_bwa_tmp \
-RUNS=3 \
-RUN_CPP=1 \
-BENCH_K=20000000 \
-OPTIONAL_READ_LIMIT=5000 \
-scripts/benchmark-median-real-data.sh
-```
+| Benchmark | Rust CPU | C++ CPU | Rust memory | C++ memory |
+|---|---:|---:|---:|---:|
+| `tutorial_bwa_small`, `-t 1` | 25.6 s | 26.5 s | 232 MB | 239 MB |
+| `tutorial_bwa_small`, `-t 4` | 22.1 s | 25.4 s | 236 MB | 246 MB |
+| `ecoli_miseq_2x250`, `-t 1` | 2.7 s | 2.6 s | 44 MB | 46 MB |
+| `ecoli_miseq_2x250`, `-t 1 -k 5` | 42.6 s | 43.6 s | 354 MB | 547 MB |
+| `index` of E. coli | 3.1 s | 3.1 s | 108 MB | 110 MB |
 
-| Benchmark | Runs | Rust median | C++ median | Original/Rust speedup | Parity |
-|---|---:|---:|---:|---:|---|
-| `tutorial_bwa_small/default_pe_t1` | 3 | 10.919 s | 12.624 s | 1.156x | SAM body identical |
-| `ecoli_miseq_2x250/default_pe_t1` | 3 | 1.309 s | 2.439 s | 1.863x | SAM body identical |
-| `ecoli_miseq_2x250/seed_len_k5_pe` | 3 | 30.906 s | 27.779 s | 0.899x | SAM body identical |
-
-Across the completed paired-end mapping rows, the arithmetic mean
-original/Rust wall-time speedup is 1.31x. RSS was not captured separately by
-this median script, so the 2026-07-14 roll-up leaves the memory ratio as `NA`.
+`scripts/benchmark-median-real-data.sh` measures the elapsed time on an idle machine.
 
 ### Historical Index Benchmark
 
@@ -183,8 +177,7 @@ The historical README index-construction benchmark used the first approximately
 50 MB of HOVD FASTA records from
 `/husky/henriksson/atrandi/kraken_ref/hovd/rep2/HOVD-geneseqences.fasta`,
 written to `.tmp/index_bench_hovd50/hovd_first_records_50mb.fa`. That source
-file was missing during the 2026-07-14 audit, so these numbers are not part of
-the fresh rerun.
+file is no longer available, so these numbers are from an older version.
 
 | Command | Wall time | Max RSS |
 |---|---:|---:|
