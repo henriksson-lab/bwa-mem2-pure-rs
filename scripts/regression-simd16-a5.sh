@@ -31,7 +31,7 @@ if [[ ! -x "$CPP_BIN" ]]; then
   exit 1
 fi
 
-CARGO_NET_OFFLINE=true TMPDIR="$TMPDIR" cargo build --release --bin bwa-mem2-rs
+CARGO_NET_OFFLINE=true TMPDIR="$TMPDIR" cargo build --release --features cli --bin bwa-mem2-rs
 
 if [[ ! -f "${PREFIX}.bwt.2bit.64" ]]; then
   echo "[regression] indexing fixture with Rust binary: $PREFIX" >&2
@@ -46,9 +46,9 @@ RUST_SAM="$OUT_DIR/a5.rust.sam"
 CPP_BODY="$OUT_DIR/a5.cpp.body.sam"
 RUST_BODY="$OUT_DIR/a5.rust.body.sam"
 
-echo "[regression] MiSeq 2x250 PE -A 5 with default SIMD16 dispatch" >&2
-"$CPP_BIN" mem -o "$CPP_SAM" -t 1 -K "$BENCH_K" -A 5 "$PREFIX" "$SUB_R1" "$SUB_R2" >"$OUT_DIR/a5.cpp.log" 2>&1
-"$RUST_BIN" mem -o "$RUST_SAM" -t 1 -K "$BENCH_K" -A 5 "$PREFIX" "$SUB_R1" "$SUB_R2" >"$OUT_DIR/a5.rust.log" 2>&1
+echo "[regression] MiSeq 2x250 PE -A 5 -d 100 with default SIMD16 dispatch" >&2
+"$CPP_BIN" mem -o "$CPP_SAM" -t 1 -K "$BENCH_K" -A 5 -d 100 "$PREFIX" "$SUB_R1" "$SUB_R2" >"$OUT_DIR/a5.cpp.log" 2>&1
+"$RUST_BIN" mem -o "$RUST_SAM" -t 1 -K "$BENCH_K" -A 5 -d 100 "$PREFIX" "$SUB_R1" "$SUB_R2" >"$OUT_DIR/a5.rust.log" 2>&1
 
 python3 - "$CPP_SAM" "$CPP_BODY" "$RUST_SAM" "$RUST_BODY" <<'PY'
 import sys

@@ -50,6 +50,25 @@ impl kstring_t {
         std::str::from_utf8(self.as_bytes()).expect("kstring_t contains invalid UTF-8")
     }
 
+    /// Replace the content, keeping the allocation.
+    pub fn set(&mut self, bytes: &[u8]) {
+        self.start_writing().extend_from_slice(bytes);
+        self.finish_writing();
+    }
+
+    /// Clear the string and hand out its buffer. Call [`Self::finish_writing`] afterwards.
+    pub(crate) fn start_writing(&mut self) -> &mut Vec<u8> {
+        self.l = 0;
+        self.s.clear();
+        &mut self.s
+    }
+
+    pub(crate) fn finish_writing(&mut self) {
+        self.l = self.s.len();
+        self.s.push(0);
+        self.m = self.s.len();
+    }
+
     #[inline]
     fn ensure_allocated(&mut self, size: usize) {
         if self.m < size {

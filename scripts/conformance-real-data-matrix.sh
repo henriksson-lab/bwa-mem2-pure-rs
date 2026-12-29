@@ -5,7 +5,6 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_ROOT="${OUT_ROOT:-$ROOT/.tmp/conformance_real_data_matrix}"
 READ_LIMIT="${READ_LIMIT:-2000}"
 OPTIONAL_READ_LIMIT="${OPTIONAL_READ_LIMIT:-5000}"
-STRICT_KNOWN_GAPS="${STRICT_KNOWN_GAPS:-1}"
 
 run_dataset() {
   local name="$1"
@@ -15,6 +14,7 @@ run_dataset() {
   local r2="$5"
   local run_pe="$6"
   local run_se="$7"
+  local differs="${8:-}"
 
   if [[ ! -f "$ref" || ! -f "$r1" ]]; then
     echo "[matrix] skip $name: missing $ref or $r1" >&2
@@ -33,9 +33,9 @@ run_dataset() {
   PREFIX_NAME="$name" \
   OUT_DIR="$OUT_ROOT/$name" \
   READ_LIMIT="$READ_LIMIT" \
-  STRICT_KNOWN_GAPS="$STRICT_KNOWN_GAPS" \
   RUN_PE="$run_pe" \
   RUN_SE="$run_se" \
+  DIFFERS="$differs" \
     "$ROOT/scripts/conformance-bwa.sh"
 }
 
@@ -55,6 +55,7 @@ run_dataset \
   "$ROOT/external/ecoli_miseq_2x250/SRR13321180_1.sub${OPTIONAL_READ_LIMIT}.fastq" \
   "$ROOT/external/ecoli_miseq_2x250/SRR13321180_2.sub${OPTIONAL_READ_LIMIT}.fastq" \
   1 \
-  0
+  0 \
+  "chunk_K1_pe gap_open_O4_pe" # a batch with a single seed; a rescued mate with two gaps
 
 echo "[matrix] reports under $OUT_ROOT" >&2

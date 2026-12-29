@@ -7,6 +7,9 @@
 
 //! Port of `bwa-mem2/src/sais.h`.
 
+use crate::error::try_filled_vec;
+use std::io;
+
 // --- sais.h ---
 
 #[doc = "Original function: getCounts:52"]
@@ -410,18 +413,18 @@ pub fn sais_suffixes_u32(binary_ref_seq: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-fn upstream_counts<T: SaisSymbol>(text: &[T], k: usize) -> Vec<i64> {
-    let mut counts = vec![0_i64; k];
+fn upstream_counts<T: SaisSymbol>(text: &[T], k: usize) -> io::Result<Vec<i64>> {
+    let mut counts = try_filled_vec(0_i64, k)?;
     for &c in text {
         counts[c.bucket()] += 1;
     }
-    counts
+    Ok(counts)
 }
 
-fn upstream_buckets(counts: &[i64], end: bool) -> Vec<i64> {
-    let mut buckets = vec![0_i64; counts.len()];
+fn upstream_buckets(counts: &[i64], end: bool) -> io::Result<Vec<i64>> {
+    let mut buckets = try_filled_vec(0_i64, counts.len())?;
     upstream_buckets_into(counts, &mut buckets, end);
-    buckets
+    Ok(buckets)
 }
 
 fn upstream_buckets_into(counts: &[i64], buckets: &mut [i64], end: bool) {
@@ -911,10 +914,10 @@ fn upstream_stage1sort<T: SaisSymbol>(
     sa: &mut [i64],
     k: usize,
     flags: u32,
-) -> (i64, i64, Vec<i64>, Vec<i64>) {
+) -> io::Result<(i64, i64, Vec<i64>, Vec<i64>)> {
     let n = i64::try_from(text.len()).expect("len");
-    let counts = upstream_counts(text, k);
-    let mut buckets = upstream_buckets(&counts, true);
+    let counts = upstream_counts(text, k)?;
+    let mut buckets = upstream_buckets(&counts, true)?;
     sa.fill(0);
 
     let mut b = n - 1;
@@ -973,7 +976,7 @@ fn upstream_stage1sort<T: SaisSymbol>(
             if j + 1 < n {
                 buckets[text[(j + 1) as usize].bucket()] += 1;
             }
-            let mut d_seen = vec![0_i64; k * 2];
+            let mut d_seen = try_filled_vec(0_i64, k * 2)?;
             let mut end = 0_i64;
             for idx in 0..k {
                 end += counts[idx];
@@ -997,17 +1000,22 @@ fn upstream_stage1sort<T: SaisSymbol>(
         0
     };
 
-    (m, name, counts, buckets)
+    Ok((m, name, counts, buckets))
 }
 
-fn upstream_suffixsort_into<T: SaisSymbol>(text: &[T], sa_work: &mut [i64], k: usize, fs: i64) {
+fn upstream_suffixsort_into<T: SaisSymbol>(
+    text: &[T],
+    sa_work: &mut [i64],
+    k: usize,
+    fs: i64,
+) -> io::Result<()> {
     let n = i64::try_from(text.len()).expect("len");
     if n == 0 {
-        return;
+        return Ok(());
     }
     if n == 1 {
         sa_work[0] = 0;
-        return;
+        return Ok(());
     }
 
     debug_assert!(sa_work.len() >= usize::try_from(n + fs).expect("workspace len"));
@@ -1042,7 +1050,7 @@ fn upstream_suffixsort_into<T: SaisSymbol>(text: &[T], sa_work: &mut [i64], k: u
             flags |= 32;
         }
     }
-    let (m, name, mut counts, mut buckets) = upstream_stage1sort(text, sa, k, flags);
+    let (m, name, mut counts, mut buckets) = upstream_stage1sort(text, sa, k, flags)?;
 
     if name < m {
         let mut newfs = (n + fs) - (m * 2);
@@ -1075,7 +1083,7 @@ fn upstream_suffixsort_into<T: SaisSymbol>(text: &[T], sa_work: &mut [i64], k: u
         {
             let (recursive_workspace, reduced_text_region) = sa_work.split_at_mut(ra_start);
             let reduced_text = &reduced_text_region[..m_usize];
-            upstream_suffixsort_into(reduced_text, recursive_workspace, name as usize, newfs);
+            upstream_suffixsort_into(reduced_text, recursive_workspace, name as usize, newfs)?;
         }
 
         let mut j = m - 1;
@@ -1137,7 +1145,7 @@ fn upstream_suffixsort_into<T: SaisSymbol>(text: &[T], sa_work: &mut [i64], k: u
             &mut counts,
             &mut buckets,
         );
-        return;
+        return Ok(());
     }
 
     upstream_stage3sort(
@@ -1149,17 +1157,23 @@ fn upstream_suffixsort_into<T: SaisSymbol>(text: &[T], sa_work: &mut [i64], k: u
         &mut counts,
         &mut buckets,
     );
+    Ok(())
 }
 
-fn upstream_suffixsort_with_fs<T: SaisSymbol>(text: &[T], k: usize, fs: i64) -> Vec<i64> {
+fn upstream_suffixsort_with_fs<T: SaisSymbol>(
+    text: &[T],
+    k: usize,
+    fs: i64,
+) -> io::Result<Vec<i64>> {
     let n = i64::try_from(text.len()).expect("len");
-    let mut sa = vec![0_i64; usize::try_from(n + fs).expect("workspace len")];
-    upstream_suffixsort_into(text, &mut sa, k, fs);
+    let workspace_len = usize::try_from(n + fs).expect("workspace len");
+    let mut sa = try_filled_vec(0_i64, workspace_len)?;
+    upstream_suffixsort_into(text, &mut sa, k, fs)?;
     sa.truncate(usize::try_from(n).expect("len"));
-    sa
+    Ok(sa)
 }
 
-fn upstream_suffixsort2<T: SaisSymbol>(text: &[T], k: usize) -> Vec<i64> {
+fn upstream_suffixsort2<T: SaisSymbol>(text: &[T], k: usize) -> io::Result<Vec<i64>> {
     upstream_suffixsort_with_fs(text, k, 0)
 }
 
@@ -1170,19 +1184,20 @@ pub fn sais_suffixes_u32_upstream_stage1_probe(binary_ref_seq: &[u8]) -> Vec<u32
     }
     let text: Vec<u8> = binary_ref_seq.iter().map(|&base| base + 1).collect();
     let mut sa = vec![0_i64; n];
-    let (_m, _name, _counts, _buckets) = upstream_stage1sort(&text, &mut sa, 256, 0);
+    let (_m, _name, _counts, _buckets) =
+        upstream_stage1sort(&text, &mut sa, 256, 0).expect("memory");
     sa.into_iter()
         .filter(|&x| x >= 0 && (x as usize) < n)
         .map(|x| x as u32)
         .collect()
 }
 
-pub fn sais_suffixes_i64_upstream_port(binary_ref_seq: &[u8]) -> Vec<i64> {
+pub fn sais_suffixes_i64_upstream_port(binary_ref_seq: &[u8]) -> io::Result<Vec<i64>> {
     let text: Vec<u8> = binary_ref_seq.iter().map(|&base| base + 1).collect();
     sais_suffixes_i64_upstream_port_mapped(&text)
 }
 
-pub fn sais_suffixes_i64_upstream_port_mapped(mapped_ref_seq: &[u8]) -> Vec<i64> {
+pub fn sais_suffixes_i64_upstream_port_mapped(mapped_ref_seq: &[u8]) -> io::Result<Vec<i64>> {
     debug_assert!(
         mapped_ref_seq.iter().all(|&base| base > 0),
         "mapped SA-IS text must reserve zero below the alphabet"
@@ -1192,6 +1207,7 @@ pub fn sais_suffixes_i64_upstream_port_mapped(mapped_ref_seq: &[u8]) -> Vec<i64>
 
 pub fn sais_suffixes_u32_upstream_port(binary_ref_seq: &[u8]) -> Vec<u32> {
     sais_suffixes_i64_upstream_port(binary_ref_seq)
+        .expect("memory")
         .into_iter()
         .map(|pos| u32::try_from(pos).expect("suffix coordinate"))
         .collect()
@@ -1293,6 +1309,35 @@ mod real_sais_tests {
         }
     }
 
+    /// Texts of a few hundred bases do not reach the code that sorts the suffixes of a genome.
+    #[test]
+    fn upstream_port_sorts_long_texts() {
+        let mut state = 1_u32;
+        let mut random = |n: usize, k: u32| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((state >> 16) % k) as u8
+                })
+                .collect()
+        };
+        let n = if cfg!(miri) { 600 } else { 3000 };
+        let bases = random(n, 4);
+        let texts = [
+            random(n, 255),
+            random(n, 2),
+            [&bases[..], &bases[..]].concat(),
+            bases[..50].repeat(n / 50),
+            bases,
+        ];
+        for text in texts {
+            let mut expected: Vec<i64> = (0..text.len() as i64).collect();
+            expected.sort_by_key(|&i| &text[i as usize..]);
+            let actual = super::sais_suffixes_i64_upstream_port(&text).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
     #[test]
     fn upstream_port_sorts_original_ascii_reference_order() {
         let cases: &[&[u8]] = &[
@@ -1304,6 +1349,7 @@ mod real_sais_tests {
         ];
         for case in cases {
             let actual = sais_suffixes_i64_upstream_port_mapped(case)
+                .unwrap()
                 .into_iter()
                 .map(|pos| u32::try_from(pos).expect("suffix coordinate"))
                 .collect::<Vec<_>>();

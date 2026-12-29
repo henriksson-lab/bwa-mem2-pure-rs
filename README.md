@@ -40,6 +40,12 @@ The binary is written to `target/release/bwa-mem2-rs` and mirrors the upstream s
 ./target/release/bwa-mem2-rs mem -t <threads> -o out.sam <prefix> <r1.fq> [r2.fq]
 ```
 
+One binary works on every x86-64 CPU: the fastest instructions (up to AVX-512) are chosen at run
+time, and all of them give the same output. There is no need for `target-cpu=native`.
+
+For valid input the output is that of upstream, except where upstream has bugs.
+[DEVIATIONS.md](DEVIATIONS.md) lists all differences.
+
 ### Input Pipes and Remote Inputs
 
 This Rust port intentionally differs from upstream `bwa-mem2` for command-style
@@ -57,7 +63,8 @@ gzip -dc reads.fq.gz | ./target/release/bwa-mem2-rs mem -t 4 -o out.sam ref -
 The `-` input still means stdin, matching upstream behavior. Local `.gz` FASTQ
 and FASTA inputs are detected and decompressed directly. Remote `http://` and
 `https://` inputs are downloaded with Rust code rather than external `curl` or
-`wget`. `ftp://` inputs are not supported.
+`wget`. A server that stops sending without closing the connection makes the run
+wait. `ftp://` inputs are not supported.
 
 The optional `mimalloc` feature can improve sustained alignment throughput, but
 the system allocator starts substantially faster for multi-gigabase references
@@ -93,7 +100,7 @@ use std::path::Path;
 use bwa_mem2_pure_rs::mem_api::{MemAligner, MemReadPair};
 use bwa_mem2_pure_rs::output::SharedWriterOutput;
 
-fn main() -> Result<(), String> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let index_prefix = Path::new("ref/ecoli_rel606");
     let mut aligner = MemAligner::builder(index_prefix)
         .threads(2)
@@ -128,11 +135,12 @@ The repository also includes a compile-checked example:
 cargo run --example mem_api -- ref/ecoli_rel606
 ```
 
-The index files must already exist for `index_prefix`, for example from `bwa-mem2-rs index -p ref/ecoli_rel606 ref/ecoli_rel606.fasta`. For server applications that already use Rayon, pass an existing `Arc<rayon::ThreadPool>` with `.thread_pool(pool)` to share it instead of creating an internal pool. The `output` module also provides `StdioOutput` and `SharedWriterOutput` for stdout/stderr-style library capture.
+The index files must already exist for `index_prefix`, for example from `mem_api::build_index` or `bwa-mem2-rs index -p ref/ecoli_rel606 ref/ecoli_rel606.fasta`. For server applications that already use Rayon, pass an existing `Arc<rayon::ThreadPool>` with `.thread_pool(pool)` to share it instead of creating an internal pool. Unless `.threads(n)` is given, all of its threads are used. The insert size is estimated from the pairs of each call, which needs at least ten good pairs; use `set_insert_size` for smaller batches. The `output` module also provides `StdioOutput` and `SharedWriterOutput` for stdout/stderr-style library capture.
 
 Library consumers do not get [`mimalloc`](https://docs.rs/mimalloc/latest/mimalloc/) through default features. Register mimalloc, or another high-performance allocator such as `jemallocator`, when sustained alignment throughput matters more than startup. The default glibc allocator scales poorly under the per-thread allocation pressure of `mem`; on the 700k-read E. coli fixture, mimalloc reduces wall time by roughly 11% at `-t 1` and 17% at `-t 4`. Conversely, glibc is substantially faster when bulk-loading a multi-gigabyte FM-index, so short-lived commands over very large references should retain the default allocator.
 
-The published crate only ships the `bwa-mem2-rs` binary plus the library. Additional `src/bin/dump-*.rs` tools in the git repository (e.g. `dump-pe-batch-read`) are development-only and intentionally excluded from the crates.io package — build them from a git checkout if needed.
+Errors are typed (`bwa_mem2_pure_rs::Error`). Reads, options and index files are checked, and problems
+are returned instead of printed. `mem_api::build_index` writes index files.
 
 ## Benchmark Setup
 

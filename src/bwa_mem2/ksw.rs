@@ -121,70 +121,9 @@ pub fn ksw_u8(
     e_ins: i32,
     xtra: i32,
 ) -> kswr_t {
-    #[cfg(target_arch = "x86_64")]
-    {
-        return ksw_u8_slices(
-            &q.query, q.m, &q.mat, q.max, tlen, target, o_del, e_del, o_ins, e_ins, xtra,
-        );
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let tlen_usize = tlen as usize;
-        let endsc_in = if (xtra & crate::bwa_mem2::ksw::KSW_XSTOP) != 0 {
-            xtra & 0xffff
-        } else {
-            i32::MAX
-        };
-        let sat_score = i32::from(255_u8.saturating_sub(q.shift));
-        let dp_stop = endsc_in.min(sat_score);
-        let (mut r, row_maxes) = local_align_affine_with_rows_endsc(
-            &q.query,
-            &target[..tlen_usize],
-            q.m,
-            &q.mat,
-            o_del,
-            e_del,
-            o_ins,
-            e_ins,
-            dp_stop,
-        );
-        let saturated = r.score >= sat_score;
-        if saturated {
-            r.score = 255;
-            r.qe = -1;
-        }
-        let minsc = if (xtra & crate::bwa_mem2::ksw::KSW_XSUBO) != 0 {
-            xtra & 0xffff
-        } else {
-            0x10000
-        };
-        let endsc = if (xtra & crate::bwa_mem2::ksw::KSW_XSTOP) != 0 {
-            xtra & 0xffff
-        } else {
-            0x10000
-        };
-        // C++ ksw.cpp:213 wraps the score2/te2 search in `if (r.score != 255)` — when SW saturates
-        // at 255, both stay at -1 (G_DEFR defaults).
-        if !saturated && r.score >= minsc {
-            let radius = (r.score + i32::from(q.max).saturating_sub(1)) / i32::from(q.max.max(1));
-            let low = r.te - radius;
-            let high = r.te + radius;
-            let b = build_score_peaks(&row_maxes, minsc);
-            let mut alt = G_DEFR;
-            for &(imax, te) in &b {
-                if (te < low || te > high) && imax > alt.score2 {
-                    alt.score2 = imax.min(255);
-                    alt.te2 = te;
-                }
-            }
-            r.score2 = alt.score2;
-            r.te2 = alt.te2;
-        }
-        if r.score >= endsc && endsc != 0x10000 {
-            return r;
-        }
-        r
-    }
+    ksw_u8_slices(
+        &q.query, q.m, &q.mat, q.max, tlen, target, o_del, e_del, o_ins, e_ins, xtra,
+    )
 }
 
 /// SSE2 striped Farrar Smith-Waterman kernel with signed-i16 score lanes.
@@ -202,62 +141,9 @@ pub fn ksw_i16(
     e_ins: i32,
     xtra: i32,
 ) -> kswr_t {
-    #[cfg(target_arch = "x86_64")]
-    {
-        return ksw_i16_slices(
-            &q.query, q.m, &q.mat, q.max, tlen, target, o_del, e_del, o_ins, e_ins, xtra,
-        );
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let tlen_usize = tlen as usize;
-        let endsc_in = if (xtra & crate::bwa_mem2::ksw::KSW_XSTOP) != 0 {
-            xtra & 0xffff
-        } else {
-            i32::MAX
-        };
-        let (mut r, row_maxes) = local_align_affine_with_rows_endsc(
-            &q.query,
-            &target[..tlen_usize],
-            q.m,
-            &q.mat,
-            o_del,
-            e_del,
-            o_ins,
-            e_ins,
-            endsc_in,
-        );
-        let minsc = if (xtra & crate::bwa_mem2::ksw::KSW_XSUBO) != 0 {
-            xtra & 0xffff
-        } else {
-            0x10000
-        };
-        let endsc = if (xtra & crate::bwa_mem2::ksw::KSW_XSTOP) != 0 {
-            xtra & 0xffff
-        } else {
-            0x10000
-        };
-        if r.score >= minsc {
-            let radius = (r.score + i32::from(q.max).saturating_sub(1)) / i32::from(q.max.max(1));
-            let low = r.te - radius;
-            let high = r.te + radius;
-            let b = build_score_peaks(&row_maxes, minsc);
-            let mut best2 = -1;
-            let mut te2 = -1;
-            for &(imax, te) in &b {
-                if (te < low || te > high) && imax > best2 {
-                    best2 = imax;
-                    te2 = te;
-                }
-            }
-            r.score2 = best2;
-            r.te2 = te2;
-        }
-        if r.score >= endsc && endsc != 0x10000 {
-            return r;
-        }
-        r
-    }
+    ksw_i16_slices(
+        &q.query, q.m, &q.mat, q.max, tlen, target, o_del, e_del, o_ins, e_ins, xtra,
+    )
 }
 
 // ============================================================================================
@@ -303,15 +189,9 @@ mod ksw_i16_sse2 {
         let m_usize = m as usize;
         let nlen = slen * 8;
         let total = m_usize * (slen as usize) * 8;
-        qp.clear();
-        if qp.capacity() < total {
-            qp.reserve(total);
-        }
-        // Every profile slot is assigned below, including padding cells, so avoid
-        // zero-initializing the buffer before immediately overwriting it.
-        unsafe {
-            qp.set_len(total);
-        }
+        // Every profile slot is assigned below, including padding cells, so the old values do not
+        // matter.
+        qp.resize(total, 0);
         let mut t = 0_usize;
         for a in 0..m_usize {
             let ma = &mat[a * m_usize..a * m_usize + m_usize];
@@ -354,24 +234,31 @@ mod ksw_i16_sse2 {
     ) -> kswr_t {
         SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            run_with_scratch(
-                query,
-                m,
-                mat,
-                q_max,
-                tlen,
-                target,
-                o_del,
-                e_del,
-                o_ins,
-                e_ins,
-                xtra,
-                &mut scratch,
+            // Without `inline(always)` the closure stays a function for SSE2.
+            crate::simd::with_avx2(
+                #[inline(always)]
+                || {
+                    run_with_scratch(
+                        query,
+                        m,
+                        mat,
+                        q_max,
+                        tlen,
+                        target,
+                        o_del,
+                        e_del,
+                        o_ins,
+                        e_ins,
+                        xtra,
+                        &mut scratch,
+                    )
+                },
             )
         })
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn run_with_scratch(
         query: &[u8],
         m: i32,
@@ -389,6 +276,7 @@ mod ksw_i16_sse2 {
         let slen = build_qp_into(query, m, mat, &mut scratch.qp);
         let slen_us = slen as usize;
         let tlen_us = tlen as usize;
+        let target = &target[..tlen_us];
         let minsc = if xtra & KSW_XSUBO != 0 {
             xtra & 0xffff
         } else {
@@ -403,14 +291,8 @@ mod ksw_i16_sse2 {
         let zero = unsafe { _mm_setzero_si128() };
         scratch.h0.clear();
         scratch.h0.resize(slen_us, zero);
-        scratch.h1.clear();
-        if scratch.h1.capacity() < slen_us {
-            scratch.h1.reserve(slen_us);
-        }
         // h1 is assigned for every stripe before it is read by the lazy-F pass.
-        unsafe {
-            scratch.h1.set_len(slen_us);
-        }
+        scratch.h1.resize(slen_us, zero);
         scratch.e_buf.clear();
         scratch.e_buf.resize(slen_us, zero);
         scratch.hmax_buf.clear();
@@ -421,15 +303,16 @@ mod ksw_i16_sse2 {
         let mut te: i32 = -1;
 
         unsafe {
-            let oe_del_v = _mm_set1_epi16((o_del + e_del) as i16);
-            let e_del_v = _mm_set1_epi16(e_del as i16);
-            let oe_ins_v = _mm_set1_epi16((o_ins + e_ins) as i16);
-            let e_ins_v = _mm_set1_epi16(e_ins as i16);
+            let cost = |x: i32| x.clamp(0, i16::MAX.into()) as i16;
+            let oe_del_v = _mm_set1_epi16(cost(o_del + e_del));
+            let e_del_v = _mm_set1_epi16(cost(e_del));
+            let oe_ins_v = _mm_set1_epi16(cost(o_ins + e_ins));
+            let e_ins_v = _mm_set1_epi16(cost(e_ins));
 
             'outer: for i in 0..tlen_us {
                 let mut f = zero;
                 let mut max_v = zero;
-                let s_base = (target[i] as usize) * slen_us;
+                let s_base = usize::from(target[i]).min(m as usize - 1) * slen_us;
                 let mut h = _mm_slli_si128::<2>(*scratch.h0.get_unchecked(slen_us - 1));
                 for j in 0..slen_us {
                     let s_v = _mm_loadu_si128(
@@ -453,10 +336,15 @@ mod ksw_i16_sse2 {
                 'lazyf: for _k in 0..16 {
                     f = _mm_slli_si128::<2>(f);
                     for j in 0..slen_us {
-                        let mut h = *scratch.h1.get_unchecked(j);
-                        h = _mm_max_epi16(h, f);
+                        let old = *scratch.h1.get_unchecked(j);
+                        let h = _mm_max_epi16(old, f);
                         *scratch.h1.get_unchecked_mut(j) = h;
-                        let h2 = _mm_subs_epu16(h, oe_ins_v);
+                        // Upstream leaves E alone, which matters if opening a gap is free.
+                        let e = scratch.e_buf.get_unchecked_mut(j);
+                        *e = _mm_max_epi16(*e, _mm_subs_epu16(h, oe_del_v));
+                        // Upstream compares with the new H, which ends the loop too early if opening a
+                        // gap is free. There is no difference otherwise.
+                        let h2 = _mm_subs_epu16(old, oe_ins_v);
                         f = _mm_subs_epu16(f, e_ins_v);
                         // C++: !movemask(cmpgt(f, h)) → exit when no F lane exceeds H.
                         if _mm_movemask_epi8(_mm_cmpgt_epi16(f, h2)) == 0 {
@@ -620,24 +508,31 @@ mod ksw_u8_sse2 {
     ) -> kswr_t {
         SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            run_with_scratch(
-                query,
-                m,
-                mat,
-                q_max,
-                tlen,
-                target,
-                o_del,
-                e_del,
-                o_ins,
-                e_ins,
-                xtra,
-                &mut scratch,
+            // Without `inline(always)` the closure stays a function for SSE2.
+            crate::simd::with_avx2(
+                #[inline(always)]
+                || {
+                    run_with_scratch(
+                        query,
+                        m,
+                        mat,
+                        q_max,
+                        tlen,
+                        target,
+                        o_del,
+                        e_del,
+                        o_ins,
+                        e_ins,
+                        xtra,
+                        &mut scratch,
+                    )
+                },
             )
         })
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn run_with_scratch(
         query: &[u8],
         m: i32,
@@ -655,6 +550,7 @@ mod ksw_u8_sse2 {
         let (slen, q_shift) = build_qp_into(query, m, mat, &mut scratch.qp);
         let slen_us = slen as usize;
         let tlen_us = tlen as usize;
+        let target = &target[..tlen_us];
 
         let minsc = if xtra & KSW_XSUBO != 0 {
             xtra & 0xffff
@@ -692,10 +588,12 @@ mod ksw_u8_sse2 {
         let peaks = &mut scratch.peaks;
 
         unsafe {
-            let oe_del_v = _mm_set1_epi8((o_del + e_del) as i8);
-            let e_del_v = _mm_set1_epi8(e_del as i8);
-            let oe_ins_v = _mm_set1_epi8((o_ins + e_ins) as i8);
-            let e_ins_v = _mm_set1_epi8(e_ins as i8);
+            // A cost that exceeds all scores must not wrap around to a small one.
+            let cost = |x: i32| x.clamp(0, 255) as u8 as i8;
+            let oe_del_v = _mm_set1_epi8(cost(o_del + e_del));
+            let e_del_v = _mm_set1_epi8(cost(e_del));
+            let oe_ins_v = _mm_set1_epi8(cost(o_ins + e_ins));
+            let e_ins_v = _mm_set1_epi8(cost(e_ins));
             let shift_v = _mm_set1_epi8(q_shift as i8);
             let zero = _mm_setzero_si128();
 
@@ -704,7 +602,7 @@ mod ksw_u8_sse2 {
                 let mut f = zero;
                 let mut max_v = zero;
                 // s is the 1st score vector for target[i]
-                let s_base = (target[i] as usize) * slen_us;
+                let s_base = usize::from(target[i]).min(m as usize - 1) * slen_us;
                 // h = H0[slen-1] shifted left by 1 byte (logical "<<" = SIMD right-shift in
                 // little-endian byte order; matches `_mm_slli_si128(h, 1)` in C++).
                 // h={2,5,8,11,14,17,-1,-1} in the segmentation example; this is H(i-1,-1).
@@ -738,16 +636,19 @@ mod ksw_u8_sse2 {
                     h = *h0.get_unchecked(j); // h = H'(i-1,j)
                     j += 1;
                 }
-                // NB: we do not need to set E(i,j) as we disallow adjacent insertion and then deletion.
                 // Lazy F propagation (SWPS3-style); H(i,j) updated in the lazy-F loop cannot exceed max.
                 // 16 max passes are sufficient for u8.
                 'lazyf: for _k in 0..16 {
                     f = _mm_slli_si128::<1>(f);
                     for j in 0..slen_us {
-                        let mut h = *h1.get_unchecked(j);
-                        h = _mm_max_epu8(h, f);
+                        let old = *h1.get_unchecked(j);
+                        let h = _mm_max_epu8(old, f);
                         *h1.get_unchecked_mut(j) = h;
-                        let h2 = _mm_subs_epu8(h, oe_ins_v);
+                        // Upstream leaves E alone, which matters if opening a gap is free.
+                        let e = e_buf.get_unchecked_mut(j);
+                        *e = _mm_max_epu8(*e, _mm_subs_epu8(h, oe_del_v));
+                        // See `ksw_i16_sse2`.
+                        let h2 = _mm_subs_epu8(old, oe_ins_v);
                         f = _mm_subs_epu8(f, e_ins_v);
                         let cmp = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_subs_epu8(f, h2), zero));
                         if cmp == 0xffff {
@@ -859,6 +760,9 @@ pub(crate) fn ksw_u8_slices(
     e_ins: i32,
     xtra: i32,
 ) -> kswr_t {
+    if query.is_empty() {
+        return G_DEFR;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         // SSE2 striped Farrar kernel — matches C++ ksw_u8 byte-for-byte.
@@ -872,7 +776,7 @@ pub(crate) fn ksw_u8_slices(
     )
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(any(test, not(target_arch = "x86_64")))]
 fn ksw_u8_slices_scalar(
     query: &[u8],
     m: i32,
@@ -895,8 +799,12 @@ fn ksw_u8_slices_scalar(
     let q_shift = byte_query_shift(m, mat);
     let sat_score = i32::from(255_u8.saturating_sub(q_shift));
     let dp_stop = endsc_in.min(sat_score);
+    // The vector kernels carry scores through the end of the query up to the next multiple of
+    // the lanes, which shows in the maxima of the rows and so in `score2`.
+    let mut padded = query.to_vec();
+    padded.resize(query.len().next_multiple_of(16), PADDING);
     let (mut r, row_maxes) = local_align_affine_with_rows_endsc(
-        query,
+        &padded,
         &target[..tlen_usize],
         m,
         mat,
@@ -956,19 +864,26 @@ pub(crate) fn ksw_i16_slices(
     e_ins: i32,
     xtra: i32,
 ) -> kswr_t {
+    if query.is_empty() {
+        return G_DEFR;
+    }
     #[cfg(target_arch = "x86_64")]
     {
-        return ksw_i16_sse2::run(
+        let r = ksw_i16_sse2::run(
             query, m, mat, q_max, tlen, target, o_del, e_del, o_ins, e_ins, xtra,
         );
+        if r.score < i32::from(i16::MAX) {
+            return r;
+        }
+        // Upstream loses the end of an alignment whose score does not fit into 16 bits. That takes
+        // a long read and a match score above 1.
     }
-    #[cfg(not(target_arch = "x86_64"))]
     ksw_i16_slices_scalar(
         query, m, mat, q_max, tlen, target, o_del, e_del, o_ins, e_ins, xtra,
     )
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+/// The portable kernel. Its scores have 32 bits.
 fn ksw_i16_slices_scalar(
     query: &[u8],
     m: i32,
@@ -988,8 +903,12 @@ fn ksw_i16_slices_scalar(
     } else {
         i32::MAX
     };
+    // The vector kernels carry scores through the end of the query up to the next multiple of
+    // the lanes, which shows in the maxima of the rows and so in `score2`.
+    let mut padded = query.to_vec();
+    padded.resize(query.len().next_multiple_of(8), PADDING);
     let (mut r, row_maxes) = local_align_affine_with_rows_endsc(
-        query,
+        &padded,
         &target[..tlen_usize],
         m,
         mat,
@@ -1114,6 +1033,9 @@ fn local_align_affine_with_rows(
     local_align_affine_with_rows_endsc(query, target, m, mat, o_del, e_del, o_ins, e_ins, i32::MAX)
 }
 
+/// A query base that scores 0 against every base.
+const PADDING: u8 = u8::MAX;
+
 fn local_align_affine_with_rows_endsc(
     query: &[u8],
     target: &[u8],
@@ -1141,7 +1063,7 @@ fn local_align_affine_with_rows_endsc(
     // exactly qlen+1 — bounds checks dominated this hot path (~25% perf win).
     for i in 1..=tlen {
         let mut row_max = 0_i32;
-        let target_base = usize::from(target[i - 1]);
+        let target_base = usize::from(target[i - 1]).min(m_usize - 1);
         let mat_row = &mat[target_base * m_usize..target_base * m_usize + m_usize];
         let mut f_left = MINUS_INF;
         h_curr[0] = 0;
@@ -1153,8 +1075,8 @@ fn local_align_affine_with_rows_endsc(
         // SAFETY: qlen+1 elements, j∈1..=qlen, j-1∈0..qlen.
         for j in 1..=qlen {
             unsafe {
-                let score =
-                    i32::from(*mat_row.get_unchecked(usize::from(*qslice.get_unchecked(j - 1))));
+                let base = usize::from(*qslice.get_unchecked(j - 1));
+                let score = mat_row.get(base).map_or(0, |&s| i32::from(s));
                 let e_ij = (*hp.get_unchecked(j) - oe_del).max(*ep.get_unchecked(j) - e_del);
                 let f_ij = (*h_curr.get_unchecked(j - 1) - oe_ins).max(f_left - e_ins);
                 let diag = *hp.get_unchecked(j - 1) + score;
@@ -1268,28 +1190,30 @@ pub fn ksw_align2(
     revseq(r.qe + 1, query);
     revseq(r.te + 1, target);
     let qe1_us = (r.qe + 1) as usize;
+    // Upstream passes the whole target and relies on the stop score, which is limited to 16 bits.
+    let te1_us = (r.te + 1) as usize;
     let q2 = ksw_qinit(size, r.qe + 1, &query[..qe1_us], m, mat);
     let rr = if q2.size == 2 {
         ksw_i16(
             &q2,
-            tlen,
-            &target[..tlen_us],
+            r.te + 1,
+            &target[..te1_us],
             o_del,
             e_del,
             o_ins,
             e_ins,
-            KSW_XSTOP | r.score,
+            stop_at(r.score),
         )
     } else {
         ksw_u8(
             &q2,
-            tlen,
-            &target[..tlen_us],
+            r.te + 1,
+            &target[..te1_us],
             o_del,
             e_del,
             o_ins,
             e_ins,
-            KSW_XSTOP | r.score,
+            stop_at(r.score),
         )
     };
     revseq(r.qe + 1, query);
@@ -1341,6 +1265,16 @@ pub fn ksw_align(
     ksw_align2(
         qlen, query, tlen, target, m, mat, gapo, gape, gapo, gape, xtra, qry,
     )
+}
+
+/// The flags for the backward pass of [`ksw_align2`], which can end when it gets to `score`.
+/// Larger scores do not fit next to the flags, and then it goes to the end.
+pub(crate) fn stop_at(score: i32) -> i32 {
+    if score <= 0xffff {
+        KSW_XSTOP | score
+    } else {
+        0
+    }
 }
 
 // ********************
@@ -1639,6 +1573,8 @@ pub fn ksw_global2(
     let qlen_usize = qlen as usize;
     let tlen_usize = tlen as usize;
     let m_usize = m as usize;
+    let query = &query[..qlen_usize];
+    let target = &target[..tlen_usize];
     let oe_del = o_del + e_del;
     let oe_ins = o_ins + e_ins;
     let mut n_cigar_opt = n_cigar_;
@@ -1660,7 +1596,9 @@ pub fn ksw_global2(
         let mut eh = Vec::new();
         let need_z = n_cigar_opt.is_some() && cigar_.is_some();
         if need_z {
-            let z_len = n_col_usize * tlen_usize;
+            let z_len = n_col_usize
+                .checked_mul(tlen_usize)
+                .expect("backtrack matrix fits into memory");
             z.resize(z_len, 0);
         }
         // Skip the resize-with-zero step: every qp byte is overwritten by extend below.
@@ -1703,7 +1641,9 @@ pub fn ksw_global2(
                 MINUS_INF
             };
             let i_us = i as usize;
-            let q = &qp[usize::from(target[i_us]) * qlen_usize..];
+            // SAFETY of the loops below: this has `qlen` entries, since `target[i] < m`. A row of `z`
+            // has `n_col` entries, and the band is not wider.
+            let q = &qp[usize::from(target[i_us]) * qlen_usize..][..qlen_usize];
             // Inner-DP bounds-check elimination: j ∈ [beg, end) ⊆ [0, qlen), eh has qlen+1 entries
             // and q has at least qlen entries, so j and j as usize are in range.
             let beg_us = beg as usize;
@@ -2280,5 +2220,274 @@ mod tests {
         assert_eq!(gtle, gtle2);
         assert_eq!(gscore, gscore2);
         assert_eq!(max_off, max_off2);
+    }
+
+    /// The portable, SSE2 and AVX-512 kernels must agree, or the output depends on the CPU.
+    #[test]
+    fn all_rescue_kernels_agree() {
+        use crate::bwa_mem2::bandedswa::SeqPair;
+        use crate::bwa_mem2::kswv::kswv;
+
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let rounds = if cfg!(miri) {
+            1
+        } else if cfg!(debug_assertions) {
+            10
+        } else {
+            200
+        };
+        for round in 0..rounds {
+            let (a, b) = (1 + below(3) as i32, below(9) as i32);
+            let [o_del, o_ins] = [0; 2].map(|_: i32| [0, 1, 3, 6, 40][below(5)]);
+            let [e_del, e_ins] = [0; 2].map(|_: i32| [1, 1, 2, 5][below(4)]);
+            let mut mat = [0_i8; 25];
+            crate::bwa_mem2::bwa::bwa_fill_scmat(a, b, &mut mat);
+
+            let (mut targets, mut queries) = (Vec::new(), Vec::new());
+            let mut pairs = Vec::new();
+            let n = 1 + below(130);
+            let max_query = [20, 80, 160][below(3)];
+            for regid in 0..n {
+                let (idr, idq) = (targets.len(), queries.len());
+                let repeat = below(3) == 0;
+                for i in 0..1 + below(400) {
+                    targets.push(match below(60) {
+                        0 => 4,
+                        _ if repeat && i > 40 => targets[idr + i - 40],
+                        _ => below(4) as u8,
+                    });
+                }
+                let target = &targets[idr..];
+                let mut at = below(target.len());
+                for _ in 0..1 + below(max_query) {
+                    match below(30) {
+                        0 => at += 1 + below(8),
+                        1 => at = at.saturating_sub(below(8)),
+                        _ => {}
+                    }
+                    let copy = below(25) != 0 && at < target.len();
+                    queries.push(if copy { target[at] } else { below(5) as u8 });
+                    at += 1;
+                }
+                let len2 = (queries.len() - idq) as i32;
+                let byte = len2 * a + b.max(1) < 255;
+                pairs.push(SeqPair {
+                    idr: idr as i64,
+                    idq: idq as i64,
+                    id: regid as i32,
+                    regid: regid as i32,
+                    len1: target.len() as i32,
+                    len2,
+                    h0: KSW_XSUBO | (1 + below(30) as i32) | if byte { KSW_XBYTE } else { 0 },
+                    ..Default::default()
+                });
+            }
+            let q_max = super::ksw_qmax(5, &mat);
+            for bytes in [true, false] {
+                let mut lanes: Vec<_> = pairs
+                    .iter()
+                    .filter(|p| !bytes || p.h0 & KSW_XBYTE != 0)
+                    .copied()
+                    .collect();
+                let mut batch = vec![super::G_DEFR; n];
+                let kernels =
+                    kswv::ctor(o_del, e_del, o_ins, e_ins, a as i8, -b as i8, 1, None, None);
+                let run = if bytes {
+                    kswv::get_scores8
+                } else {
+                    kswv::get_scores16
+                };
+                let count = lanes.len() as i32;
+                run(
+                    &kernels, &mut lanes, &targets, &queries, &mut batch, count, 1, 0,
+                );
+                let (portable, native) = if bytes {
+                    (
+                        super::ksw_u8_slices_scalar as fn(_, _, _, _, _, _, _, _, _, _, _) -> _,
+                        super::ksw_u8_slices as fn(_, _, _, _, _, _, _, _, _, _, _) -> _,
+                    )
+                } else {
+                    (
+                        super::ksw_i16_slices_scalar as fn(_, _, _, _, _, _, _, _, _, _, _) -> _,
+                        super::ksw_i16_slices as fn(_, _, _, _, _, _, _, _, _, _, _) -> _,
+                    )
+                };
+                for p in &lanes {
+                    let query: &[u8] = &queries[p.idq as usize..][..p.len2 as usize];
+                    let target: &[u8] = &targets[p.idr as usize..][..p.len1 as usize];
+                    let mat: &[i8] = &mat;
+                    let one: super::kswr_t = portable(
+                        query, 5, mat, q_max, p.len1, target, o_del, e_del, o_ins, e_ins, p.h0,
+                    );
+                    let two: super::kswr_t = native(
+                        query, 5, mat, q_max, p.len1, target, o_del, e_del, o_ins, e_ins, p.h0,
+                    );
+                    let case = format!(
+                        "round {round} bytes {bytes} a {a} b {b} o {o_del},{o_ins} e {e_del},{e_ins} \
+                         q {query:?} t {target:?} minsc {}",
+                        p.h0 & 0xffff
+                    );
+                    // Without a score there is no end.
+                    let key = |r: &super::kswr_t| {
+                        let end = if r.score > 0 { (r.te, r.qe) } else { (-1, -1) };
+                        (r.score, end, r.score2, r.te2)
+                    };
+                    assert_eq!(key(&one), key(&two), "portable, native: {case}");
+                    assert_eq!(
+                        key(&two),
+                        key(&batch[p.regid as usize]),
+                        "native, batch: {case}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The positions of these hits are close to the limit of 16-bit lanes.
+    #[test]
+    fn rescue_kernels_agree_for_long_windows() {
+        use crate::bwa_mem2::bandedswa::SeqPair;
+        use crate::bwa_mem2::kswv::kswv;
+        if cfg!(miri) {
+            return;
+        }
+        let mut state = 88172645463325252_u64;
+        let mut mat = [0_i8; 25];
+        crate::bwa_mem2::bwa::bwa_fill_scmat(1, 4, &mut mat);
+        let q_max = super::ksw_qmax(5, &mat);
+        let target: Vec<u8> = (0..32800)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 11 & 3) as u8
+            })
+            .collect();
+        for (len1, len2) in [(32600, 100), (32650, 100), (32700, 150), (32751, 240)] {
+            let query = &target[len1 - len2 - 5..len1 - 5];
+            for (bytes, flag) in [(true, KSW_XBYTE), (false, 0)] {
+                let mut pairs = [SeqPair {
+                    len1: len1 as i32,
+                    len2: len2 as i32,
+                    h0: KSW_XSUBO | 19 | flag,
+                    ..Default::default()
+                }];
+                let mut batch = [super::G_DEFR];
+                let kernels = kswv::ctor(6, 1, 6, 1, 1, -4, 1, None, None);
+                let one = if bytes {
+                    kernels.get_scores8(&mut pairs, &target, query, &mut batch, 1, 1, 0);
+                    super::ksw_u8_slices
+                } else {
+                    kernels.get_scores16(&mut pairs, &target, query, &mut batch, 1, 1, 0);
+                    super::ksw_i16_slices
+                }(
+                    query,
+                    5,
+                    &mat,
+                    q_max,
+                    len1 as i32,
+                    &target[..len1],
+                    6,
+                    1,
+                    6,
+                    1,
+                    pairs[0].h0,
+                );
+                let key = |r: &super::kswr_t| (r.score, r.te, r.qe, r.score2, r.te2);
+                assert_eq!(key(&one).0, len2 as i32);
+                assert_eq!(key(&one), key(&batch[0]), "{len1} {len2} {bytes}");
+            }
+        }
+    }
+
+    #[test]
+    fn scores_above_16_bits_are_found() {
+        if cfg!(miri) {
+            return;
+        }
+        // 600 bases with a mismatch every 50, at 127 each
+        let mut mat = [0_i8; 25];
+        crate::bwa_mem2::bwa::bwa_fill_scmat(127, 4, &mut mat);
+        let mut state = 1_u32;
+        let mut target: Vec<u8> = (0..700)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 30) as u8
+            })
+            .collect();
+        let mut query = target[50..650].to_vec();
+        for base in query.iter_mut().skip(25).step_by(50) {
+            *base ^= 1;
+        }
+        let score = 588 * 127 - 12 * 4;
+        assert!(score > 0xffff);
+        let r = ksw_align2(
+            600,
+            &mut query,
+            700,
+            &mut target,
+            5,
+            &mat,
+            200,
+            100,
+            200,
+            100,
+            KSW_XSUBO | KSW_XSTART | 100,
+            None,
+        );
+        assert_eq!((r.score, r.qb, r.qe), (score, 0, 599));
+        assert_eq!((r.tb, r.te), (50, 649));
+    }
+
+    #[test]
+    fn start_is_found_if_the_window_goes_on_like_the_query() {
+        if cfg!(miri) {
+            return;
+        }
+        // The hit starts with the window. Bases follow it that a backward pass over the whole
+        // window would take for the unaligned start of the query.
+        let mut mat = [0_i8; 25];
+        crate::bwa_mem2::bwa::bwa_fill_scmat(127, 127, &mut mat);
+        let mut state = 1_u32;
+        let mut bases = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (state >> 30) as u8
+                })
+                .collect()
+        };
+        let (hit, clip) = (bases(600), bases(30));
+        let mut query = [&clip[..], &hit[..]].concat();
+        // the last base of the clip is the next one in the backward direction
+        let mut target = [
+            &hit[..],
+            &clip.iter().rev().copied().collect::<Vec<_>>()[..],
+        ]
+        .concat();
+        let (qlen, tlen) = (query.len() as i32, target.len() as i32);
+        let xtra = KSW_XSUBO | KSW_XSTART | 100;
+        let r = ksw_align2(
+            qlen,
+            &mut query,
+            tlen,
+            &mut target,
+            5,
+            &mat,
+            500,
+            100,
+            500,
+            100,
+            xtra,
+            None,
+        );
+        assert_eq!((r.score, r.qb, r.qe), (600 * 127, 30, 629));
+        assert_eq!((r.tb, r.te), (0, 599));
     }
 }

@@ -8,6 +8,7 @@
 //! Port of `bwa-mem2/src/read_index_ele.h` + `bwa-mem2/src/read_index_ele.cpp`.
 
 use crate::bwa_mem2::bntseq::{bns_destroy, bns_restore, bntseq_t};
+use crate::error::{Error, Result};
 use std::io::Read;
 use std::path::Path;
 
@@ -76,35 +77,30 @@ impl indexEle {
     /// # Arguments
     /// * `hint` - prefix path of the index files (without per-file suffix).
     /// * `which` - bitmask of `BWA_IDX_BWT` / `BWA_IDX_BNS` / `BWA_IDX_PAC`
-    ///   (`BWA_IDX_ALL` for everything). `BWA_IDX_BNS` triggers restoring the
-    ///   `bntseq_t` and reporting the ALT contig count; `BWA_IDX_PAC` reads
+    ///   (`BWA_IDX_ALL` for everything). `BWA_IDX_BNS` restores the `bntseq_t`,
+    ///   `BWA_IDX_PAC` reads
     ///   the concatenated 2-bit-encoded reference into `idx.pac`.
     #[doc = "Original function: indexEle::bwa_idx_load_ele:60"]
-    pub fn bwa_idx_load_ele(&mut self, hint: &str, which: i32) {
-        let prefix = hint.to_string();
-        eprintln!("* Index prefix: {}", prefix);
-
+    pub fn bwa_idx_load_ele(&mut self, hint: &str, which: i32) -> Result<()> {
         if which & BWA_IDX_BNS != 0 {
-            let bns = bns_restore(&prefix);
-            let alt_count = bns.anns.iter().filter(|ann| ann.is_alt != 0).count();
-            eprintln!("* Read {} ALT contigs", alt_count);
-
+            let bns = bns_restore(hint)?;
             if which & BWA_IDX_PAC != 0 {
-                let pac_len = usize::try_from(bns.l_pac / 4 + 1).expect("pac length overflow");
-                let mut pac = vec![0; pac_len];
-                let mut file = bns
-                    .fp_pac
-                    .as_ref()
-                    .expect("missing pac file")
-                    .try_clone()
-                    .expect("clone pac file");
+                let pac_len = bns.l_pac / 4 + 1;
                 // concatenated 2-bit encoded sequence
-                file.read_exact(&mut pac).expect("read pac");
+                let mut pac = Vec::new();
+                if let Some(file) = &bns.fp_pac {
+                    file.take(pac_len as u64)
+                        .read_to_end(&mut pac)
+                        .map_err(|e| Error::io(format!("failed to read '{hint}.pac'"), e))?;
+                }
+                if pac.len() as i64 != pac_len {
+                    return Err(Error::InvalidIndex(format!("'{hint}.pac' is truncated")));
+                }
                 self.idx.pac = pac;
             }
-
             self.idx.bns = Some(bns);
         }
+        Ok(())
     }
 
     /// Infer the on-disk index prefix from a user-supplied path hint.
@@ -235,7 +231,8 @@ mod tests {
         ele.bwa_idx_load_ele(
             prefix.to_str().expect("utf8"),
             super::BWA_IDX_BNS | super::BWA_IDX_PAC,
-        );
+        )
+        .unwrap();
 
         assert_eq!(ele.idx.pac, vec![1, 2, 3, 4]);
         let bns = ele.idx.bns.as_ref().expect("loaded bns");

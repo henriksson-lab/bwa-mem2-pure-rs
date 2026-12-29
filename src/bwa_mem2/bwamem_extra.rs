@@ -215,10 +215,7 @@ pub fn mem_gen_alt(
         for &cigar in t.cigar.iter().take(t.n_cigar as usize) {
             kputw((cigar >> 4) as i32, dst);
             let op_idx = (cigar & 0xf) as usize;
-            kputc(
-                i32::from(unsafe { *MIDSHN_LUT.get_unchecked(op_idx.min(5)) }),
-                dst,
-            );
+            kputc(i32::from(MIDSHN_LUT[op_idx.min(5)]), dst);
         }
         kputc(i32::from(b','), dst);
         kputw(t.NM as i32, dst);

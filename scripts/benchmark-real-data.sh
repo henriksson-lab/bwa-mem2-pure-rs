@@ -56,7 +56,7 @@ with open(src, encoding="utf-8") as inp, open(dst, "w", encoding="utf-8") as out
 PY
 }
 
-CARGO_NET_OFFLINE=true TMPDIR="$TMPDIR" cargo build --release --bin bwa-mem2-rs
+CARGO_NET_OFFLINE=true TMPDIR="$TMPDIR" cargo build --release --features cli --bin bwa-mem2-rs
 
 if [[ ! -f "${PREFIX}.bwt.2bit.64" ]]; then
   echo "[bench] indexing real-world fixture" >&2

@@ -50,7 +50,12 @@ pub fn main(argv: &[String]) -> i32 {
             // record-emission paths can stamp the SAM header with the exact
             // invocation (matches the C++ `ksprintf(&pg, "@PG\tID:bwa-mem2..."`
             // sequence).
-            let cmdline = argv.join(" ");
+            // Tabs and line ends would break the header line. Upstream writes them as they are.
+            let cmdline = argv
+                .join(" ")
+                .replace('\t', "\\t")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r");
             *BWA_PG.lock().expect("bwa_pg lock") = Some(format!(
                 "@PG\tID:bwa-mem2\tPN:bwa-mem2\tVN:{}\tCL:{}\n",
                 PACKAGE_VERSION, cmdline
@@ -60,8 +65,8 @@ pub fn main(argv: &[String]) -> i32 {
             ret
         }
         "version" => {
-            println!("{PACKAGE_VERSION}");
-            0
+            use std::io::Write;
+            i32::from(writeln!(std::io::stdout(), "{PACKAGE_VERSION}").is_err())
         }
         other => {
             eprintln!("ERROR: unknown command '{other}'");
@@ -136,11 +141,12 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
         fmi.dtor();
 
         let reads = dir.join("reads.fq");

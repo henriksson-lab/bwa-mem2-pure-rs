@@ -11,24 +11,26 @@ use crate::bwa_mem2::bntseq::{bns_get_seq_into, bntseq_t};
 use crate::bwa_mem2::kseq::{kseq_read, kseq_t};
 use crate::bwa_mem2::kstring::{kputc, kputw, kstring_t};
 use crate::bwa_mem2::ksw::ksw_global2;
-use crate::bwa_mem2::utils::{err_fputc, err_fputs, ErrFile};
+use crate::error::{Error, Result};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{LazyLock, Mutex, RwLock};
+use std::sync::{LazyLock, Mutex};
 
 // --- bwa.h ---
 
 #[doc = "Original struct: bseq1_t (bwa-mem2/src/bwa.h)"]
 #[derive(Debug, Default, Clone)]
 pub struct bseq1_t {
+    // `Box<str>` instead of `String`, since a batch can have millions of these.
     pub l_seq: i32,
     pub id: i32,
-    pub name: Option<String>,
-    pub comment: Option<String>,
-    pub seq: Option<String>,
-    pub qual: Option<String>,
-    pub sam: Option<String>,
+    pub name: Option<Box<str>>,
+    pub comment: Option<Box<str>>,
+    pub seq: Option<Box<str>>,
+    pub qual: Option<Box<str>>,
+    pub sam: Option<Box<str>>,
     #[doc(hidden)]
-    pub alignments: Option<Vec<crate::mem_api::MemAlignment>>,
+    pub alignments: Option<Box<Vec<crate::mem_api::MemAlignment>>>,
 }
 
 #[doc = "Original struct: bwaidx_t (bwa-mem2/src/bwa.h)"]
@@ -38,6 +40,9 @@ pub struct bwaidx_t {
 }
 
 // --- bwa.cpp ---
+
+/// Positions in a read are kept in 16 bits during seeding. Upstream wraps around for longer reads.
+pub const MAX_READ_LEN: usize = i16::MAX as usize;
 
 #[inline]
 pub(crate) fn take_cigar_buf() -> Vec<u32> {
@@ -66,14 +71,6 @@ pub struct bwa_cigar_t {
 }
 
 pub static BWA_VERBOSE: AtomicI32 = AtomicI32::new(3);
-// RwLock instead of Mutex: read-mostly access pattern (set once at startup via bwa_set_rg,
-// then read once per SAM record × 700K records × N threads). Mutex serialized all readers via
-// lock cmpxchg (was ~13% of mem_aln2sam in -t 4 profile). RwLock allows concurrent shared reads.
-pub static BWA_RG_ID: LazyLock<RwLock<String>> = LazyLock::new(|| RwLock::new(String::new()));
-// Hot-path fast skip: when -R is not passed (the common case), every per-record SAM emission
-// would otherwise acquire the RwLock just to discover rg_id is empty. This atomic flag lets us
-// branch-out early with a single relaxed atomic load.
-pub static BWA_RG_ID_NONEMPTY: AtomicBool = AtomicBool::new(false);
 pub static BWA_PG: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
 /// Strip a trailing `/1` or `/2` read-number suffix from a FASTQ name in-place.
@@ -92,36 +89,58 @@ pub fn trim_readno(s: &mut kstring_t) {
     }
 }
 
-/// Move the current kseq record (name / comment / seq / qual) into a `bseq1_t`.
+/// Copy the current kseq record (name / comment / seq / qual) into a `bseq1_t`.
 ///
-/// The kstring buffers in `ks` are taken (not copied) and reinterpreted as `String`s; bytes came
-/// from FASTQ (printable ASCII per spec), so UTF-8 validation is skipped. `ks`'s fields are left
-/// empty for the next `kseq_read` to refill.
-///
-/// TODO (upstream): it would be better to allocate one chunk of memory, but probably it does not
-/// matter in practice.
+/// SAM is text, so bytes that are not UTF-8 are replaced in names and comments. In sequences they
+/// count as ambiguous bases, as every other letter than ACGT does. In qualities they are an error.
+/// Upstream writes all of these bytes as they are.
 #[doc = "Original function: kseq2bseq1:68"]
-pub fn kseq2bseq1(ks: &mut kseq_t, s: &mut bseq1_t) {
-    // Swap kstring buffers into bseq1_t instead of copying. The Vec<u8> in each kstring_t holds
-    // the bytes plus a trailing 0 sentinel — truncate to logical length .l before reinterpreting
-    // as String. Bytes came from FASTQ (printable ASCII by spec), so from_utf8_unchecked is safe.
-    // ks's kstring buffers are left empty (.l = 0 stays consistent with empty .s); next
-    // kseq_read pushes bytes into them via read_until.
-    fn take_kstring_as_string(ks: &mut kstring_t) -> Option<String> {
-        if ks.l == 0 {
-            return None;
+pub fn kseq2bseq1(ks: &kseq_t, s: &mut bseq1_t) -> Result<()> {
+    let text = |s: &kstring_t| {
+        let text = String::from_utf8_lossy(s.as_bytes());
+        if text.contains(|c: char| c.is_ascii_control() && c != '\t') {
+            text.replace(|c: char| c.is_ascii_control() && c != '\t', "\u{fffd}")
+        } else {
+            text.into_owned()
         }
-        let mut bytes = std::mem::take(&mut ks.s);
-        bytes.truncate(ks.l);
-        ks.l = 0;
-        ks.m = 0;
-        Some(unsafe { String::from_utf8_unchecked(bytes) })
+    };
+    // Upstream leaves the column empty if there is no name, which is not valid SAM.
+    let name = if ks.name.l > 0 {
+        text(&ks.name)
+    } else {
+        "*".into()
+    };
+    s.name = Some(name.into());
+    s.comment = (ks.comment.l > 0).then(|| text(&ks.comment).into());
+    s.set_read(ks.seq.as_bytes(), ks.qual.as_bytes())
+}
+
+impl bseq1_t {
+    /// Set the sequence and its qualities, which may be empty for FASTA.
+    pub fn set_read(&mut self, seq: &[u8], qual: &[u8]) -> Result<()> {
+        let fail = |what: &str| {
+            let name = self.name.as_deref().unwrap_or_default();
+            Err(Error::InvalidReads(format!("read `{name}` {what}")))
+        };
+        if seq.len() > MAX_READ_LEN {
+            return fail(&format!("is longer than {MAX_READ_LEN} bases"));
+        }
+        if !qual.iter().all(|q| (b'!'..=b'~').contains(q)) {
+            return fail("has qualities outside of the range '!' to '~'");
+        }
+        // Control characters are masked too, since values below 5 stand for encoded bases.
+        let seq = seq
+            .iter()
+            .map(|&c| if c.is_ascii_graphic() { c } else { b'N' })
+            .collect();
+        let (Ok(seq), Ok(qual)) = (String::from_utf8(seq), String::from_utf8(qual.to_vec())) else {
+            return fail("is not ASCII");
+        };
+        self.l_seq = seq.len() as i32;
+        self.seq = (!seq.is_empty()).then(|| seq.into());
+        self.qual = (!qual.is_empty()).then(|| qual.into());
+        Ok(())
     }
-    s.l_seq = ks.seq.l as i32;
-    s.name = take_kstring_as_string(&mut ks.name);
-    s.comment = take_kstring_as_string(&mut ks.comment);
-    s.seq = take_kstring_as_string(&mut ks.seq);
-    s.qual = take_kstring_as_string(&mut ks.qual);
 }
 
 /// Customized FASTA/Q chunk reader for MPI processing (upstream).
@@ -144,75 +163,75 @@ pub(crate) fn bseq_read(
 ///
 /// Stops once accumulated sequence length meets `chunk_size` (rounded up to an even count when
 /// paired). Emits warnings if one mate file is shorter than the other. Writes the per-record
-/// count to `n_` and the total sequence-byte count to `s`.
+/// count to `n_` and the total sequence-byte count to `s`. Ends early if `stop` is set.
 #[doc = "Original function: bseq_read_orig:170"]
 pub fn bseq_read_orig(
     chunk_size: i64,
     n_: &mut i32,
     ks1: &mut kseq_t,
-    ks2: Option<&mut kseq_t>,
+    mut ks2: Option<&mut kseq_t>,
     s: &mut i64,
-) -> Vec<bseq1_t> {
+    stop: &AtomicBool,
+) -> Result<Vec<bseq1_t>> {
+    fn push(ks: &mut kseq_t, seqs: &mut Vec<bseq1_t>) -> Result<i64> {
+        trim_readno(&mut ks.name);
+        let mut seq = bseq1_t {
+            id: seqs.len() as i32,
+            ..Default::default()
+        };
+        kseq2bseq1(ks, &mut seq)?;
+        let len = i64::from(seq.l_seq);
+        seqs.push(seq);
+        Ok(len)
+    }
+
     let mut size = 0_i64;
-    // Pre-reserve seqs to a typical batch's record count: chunk_size bytes / ~200 bytes/record
-    // ~= 100K records. Avoids the doubling-realloc churn during batch fill.
-    let initial_cap = ((chunk_size / 200).max(1024) as usize).min(200_000);
-    let mut seqs = Vec::with_capacity(initial_cap);
-    let mut ks2 = ks2;
-    while kseq_read(ks1) >= 0 {
-        if let Some(ks2_) = ks2.as_deref_mut() {
+    let mut seqs = Vec::new();
+    while kseq_read(ks1)?.is_some() {
+        if let Some(ks2) = ks2.as_deref_mut() {
             // the 2nd file has fewer reads
-            if kseq_read(ks2_) < 0 {
+            if kseq_read(ks2)?.is_none() {
                 eprintln!("[W::bseq_read_orig] the 2nd file has fewer sequences.");
                 break;
             }
         }
-
-        trim_readno(&mut ks1.name);
-        let mut seq = bseq1_t::default();
-        kseq2bseq1(ks1, &mut seq);
-        seq.id = seqs.len() as i32;
-        size += i64::from(seq.l_seq);
-        seqs.push(seq);
-
-        if let Some(ks2_) = ks2.as_deref_mut() {
-            trim_readno(&mut ks2_.name);
-            let mut seq = bseq1_t::default();
-            kseq2bseq1(ks2_, &mut seq);
-            seq.id = seqs.len() as i32;
-            size += i64::from(seq.l_seq);
-            seqs.push(seq);
+        if stop.load(Ordering::Relaxed) {
+            break;
         }
-
-        if size >= chunk_size && (seqs.len() & 1) == 0 {
+        size += push(ks1, &mut seqs)?;
+        if let Some(ks2) = ks2.as_deref_mut() {
+            size += push(ks2, &mut seqs)?;
+        }
+        // Reads without bases must not make a batch endless, and the number has to fit an i32.
+        let max_reads = chunk_size.clamp(1 << 20, 1 << 30);
+        let full = size >= chunk_size || seqs.len() as i64 >= max_reads;
+        if full && (seqs.len() & 1) == 0 {
             break;
         }
     }
     // test if the 2nd file is finished
-    if size == 0 {
-        if let Some(ks2_) = ks2.as_deref_mut() {
-            if kseq_read(ks2_) >= 0 {
+    if seqs.is_empty() && !stop.load(Ordering::Relaxed) {
+        if let Some(ks2) = ks2 {
+            if kseq_read(ks2)?.is_some() {
                 eprintln!("[W::bseq_read_orig] the 1st file has fewer sequences.");
             }
         }
     }
     *n_ = seqs.len() as i32;
     *s = size;
-    seqs
+    Ok(seqs)
 }
 
-/// Convenience wrapper that reads a chunk from a single FASTA/Q text source.
-///
-/// Builds a transient `kseq_t` from `text` and delegates to `bseq_read_orig`.
+/// Read a chunk of a FASTA/Q file.
 #[doc = "Original function: bseq_read_one_fasta_file:218"]
 pub fn bseq_read_one_fasta_file(
     chunk_size: i64,
     n_: &mut i32,
-    text: &str,
+    fp: crate::input::InputReader,
     s: &mut i64,
-) -> Vec<bseq1_t> {
-    let mut ks = kseq_t::from_text(text);
-    bseq_read_orig(chunk_size, n_, &mut ks, None, s)
+) -> Result<Vec<bseq1_t>> {
+    let mut ks = kseq_t::from_reader("input", fp);
+    bseq_read_orig(chunk_size, n_, &mut ks, None, s, &AtomicBool::new(false))
 }
 
 /// Split a sequence batch into singletons and paired-end pairs by adjacent matching names.
@@ -268,7 +287,7 @@ pub fn bwa_fill_scmat(a: i32, b: i32, mat: &mut [i8; 25]) {
     let mut k = 0_usize;
     for i in 0..4 {
         for j in 0..4 {
-            mat[k] = if i == j { a as i8 } else { -(b as i8) };
+            mat[k] = if i == j { a as i8 } else { (-b) as i8 };
             k += 1;
         }
         // ambiguous base
@@ -342,6 +361,7 @@ pub fn bwa_gen_cigar2(
     }
 
     let l_query_usize = l_query as usize;
+    let query = &mut query[..l_query_usize];
     if rb >= l_pac {
         // then reverse both query and rseq; this is to ensure indels to be placed at the leftmost
         // position
@@ -361,34 +381,18 @@ pub fn bwa_gen_cigar2(
             }
         }
         // Hoist score into a local so the compiler doesn't reload from memory each iter.
-        // Use unchecked indexing on mat (size 25, max index = 4*5+4 = 24) and rseq/query
-        // (bounded by l_query_usize); per-byte load + LUT lookup is the bottleneck.
-        let mut acc = 0_i32;
-        unsafe {
-            for i in 0..l_query_usize {
-                let ref_b = *rseq.get_unchecked(i);
-                let qer_b = *query.get_unchecked(i);
-                let idx = usize::from(ref_b) * 5 + usize::from(qer_b);
-                acc += i32::from(*mat.get_unchecked(idx));
-            }
-        }
-        *score = acc;
+        *score = rseq
+            .iter()
+            .zip(query.iter())
+            .map(|(&r, &q)| i32::from(mat[usize::from(r.min(4) * 5 + q.min(4))]))
+            .sum();
     } else {
-        // set the band-width: budget the max gap derivable from the query's half-score at the
-        // configured gap-open/extend penalties, then take the tighter of the geometric band
-        // (around |rlen-l_query|) and the user-supplied w_, with a floor of |rlen-l_query|+3.
-        let half_query = (l_query + 1) >> 1;
-        let max_ins =
-            (((half_query * i32::from(mat[0]) - o_ins) as f64) / e_ins as f64 + 1.0) as i32;
-        let max_del =
-            (((half_query * i32::from(mat[0]) - o_del) as f64) / e_del as f64 + 1.0) as i32;
-        let mut max_gap = max_ins.max(max_del);
-        max_gap = max_gap.max(1);
+        // set the band-width, with a floor of |rlen-l_query|+3. Upstream also limits it to the longest
+        // gap that half of the query can pay for. That is too narrow if an end is only kept because
+        // of a high clipping penalty (`-L`), and the caller derives `w_` from the score anyway.
         let band_delta = (rlen - i64::from(l_query)).abs() as i32;
-        let mut w = (max_gap + band_delta + 1) >> 1;
-        w = w.min(w_);
         let min_w = band_delta + 3;
-        w = w.max(min_w);
+        let w = w_.max(min_w);
         // NW alignment
 
         let mut n_cigar_tmp = 0_i32;
@@ -445,7 +449,6 @@ pub fn bwa_gen_cigar2(
             s: buf,
         };
         // Const-size LUTs let the compiler elide bounds checks on the per-base index.
-        // rseq is 2-bit-encoded (0..=4); using min(4) to keep get_unchecked sound.
         const ACGTN_LUT: [u8; 5] = *b"ACGTN";
         const TGCAN_LUT: [u8; 5] = *b"TGCAN";
         let int2base: &[u8; 5] = if rb < l_pac { &ACGTN_LUT } else { &TGCAN_LUT };
@@ -464,10 +467,7 @@ pub fn bwa_gen_cigar2(
                     if query[x + i] != rseq[y + i] {
                         kputw(u, &mut str);
                         let base_idx = usize::from(rseq[y + i].min(4));
-                        kputc(
-                            i32::from(unsafe { *int2base.get_unchecked(base_idx) }),
-                            &mut str,
-                        );
+                        kputc(i32::from(int2base[base_idx]), &mut str);
                         n_mm += 1;
                         u = 0;
                     } else {
@@ -483,10 +483,7 @@ pub fn bwa_gen_cigar2(
                     kputc(i32::from(b'^'), &mut str);
                     for i in 0..len {
                         let base_idx = usize::from(rseq[y + i].min(4));
-                        kputc(
-                            i32::from(unsafe { *int2base.get_unchecked(base_idx) }),
-                            &mut str,
-                        );
+                        kputc(i32::from(int2base[base_idx]), &mut str);
                     }
                     u = 0;
                     n_gap += len as i32;
@@ -591,7 +588,11 @@ pub(crate) fn bwa_idx2mem(_arg0: crate::support::Opaque) -> crate::support::Opaq
 /// emitted per reference sequence (with `\tAH:*` for ALT contigs). When `hdr_line` is provided
 /// it is appended verbatim, followed by the `@PG` line stashed in `BWA_PG` (if any).
 #[doc = "Original function: bwa_print_sam_hdr:523"]
-pub fn bwa_print_sam_hdr(bns: &bntseq_t, hdr_line: Option<&str>, fp: &mut ErrFile) {
+pub fn bwa_print_sam_hdr(
+    bns: &bntseq_t,
+    hdr_line: Option<&str>,
+    fp: &mut dyn Write,
+) -> std::io::Result<()> {
     let mut n_sq = 0_i32;
     if let Some(hdr_line) = hdr_line {
         let mut p = 0_usize;
@@ -605,13 +606,8 @@ pub fn bwa_print_sam_hdr(bns: &bntseq_t, hdr_line: Option<&str>, fp: &mut ErrFil
     }
     if n_sq == 0 {
         for ann in &bns.anns {
-            let line = format!("@SQ\tSN:{}\tLN:{}", ann.name, ann.len);
-            err_fputs(&line, fp);
-            if ann.is_alt != 0 {
-                err_fputs("\tAH:*\n", fp);
-            } else {
-                err_fputc(i32::from(b'\n'), fp);
-            }
+            let ah = if ann.is_alt != 0 { "\tAH:*" } else { "" };
+            writeln!(fp, "@SQ\tSN:{}\tLN:{}{ah}", ann.name, ann.len)?;
         }
     } else if n_sq != bns.n_seqs && BWA_VERBOSE.load(Ordering::Relaxed) >= 2 {
         eprintln!(
@@ -621,12 +617,12 @@ pub fn bwa_print_sam_hdr(bns: &bntseq_t, hdr_line: Option<&str>, fp: &mut ErrFil
     }
 
     if let Some(hdr_line) = hdr_line {
-        err_fputs(hdr_line, fp);
-        err_fputs("\n", fp);
+        writeln!(fp, "{hdr_line}")?;
     }
     if let Some(pg) = BWA_PG.lock().expect("bwa_pg lock").as_ref() {
-        err_fputs(pg, fp);
+        fp.write_all(pg.as_bytes())?;
     }
+    Ok(())
 }
 
 /// Replace C-style backslash escapes (`\t`, `\n`, `\r`, `\\`) with the literal byte.
@@ -657,43 +653,31 @@ pub fn bwa_escape(s: &str) -> String {
     out
 }
 
-/// Parse the user-supplied `@RG` line, set `BWA_RG_ID`, and return the escaped line.
+/// Parse the user-supplied `@RG` line. Returns the unescaped line and its `ID`.
 ///
-/// Validates that `s` begins with `@RG`, extracts the `ID:` token (at most 255 characters), and
-/// stores it in `BWA_RG_ID` for use by `mem_aln2sam`. Returns `None` on any validation failure;
-/// the escaped header line on success.
+/// Validates that `s` begins with `@RG` and has an `ID:` token of at most 255 characters. Upstream
+/// stores the ID in the global `bwa_rg_id`; here it belongs into [`mem_opt_t::rg_id`].
+///
+/// [`mem_opt_t::rg_id`]: crate::bwa_mem2::bwamem::mem_opt_t::rg_id
 #[doc = "Original function: bwa_set_rg:583"]
-pub fn bwa_set_rg(s: &str) -> Option<String> {
-    *BWA_RG_ID.write().expect("bwa_rg_id lock") = String::new();
-    BWA_RG_ID_NONEMPTY.store(false, Ordering::Relaxed);
+pub fn bwa_set_rg(s: &str) -> Result<(String, String)> {
+    let fail = |msg: &str| Err(Error::InvalidOption(msg.into()));
     if !s.starts_with("@RG") {
-        if BWA_VERBOSE.load(Ordering::Relaxed) >= 1 {
-            eprintln!("[E::bwa_set_rg] the read group line is not started with @RG");
-        }
-        return None;
+        return fail("the read group line is not started with @RG");
     }
     let rg_line = bwa_escape(s);
-    let Some(id_idx) = rg_line.find("\tID:") else {
-        if BWA_VERBOSE.load(Ordering::Relaxed) >= 1 {
-            eprintln!("[E::bwa_set_rg] no ID at the read group line");
-        }
-        return None;
+    let Some((_, id)) = rg_line.split_once("\tID:") else {
+        return fail("no ID at the read group line");
     };
-    let id_start = id_idx + 4;
-    let id_end = rg_line[id_start..]
-        .find(['\t', '\n'])
-        .map(|x| id_start + x)
-        .unwrap_or(rg_line.len());
-    let id = &rg_line[id_start..id_end];
-    if id.len() + 1 > 256 {
-        if BWA_VERBOSE.load(Ordering::Relaxed) >= 1 {
-            eprintln!("[E::bwa_set_rg] @RG:ID is longer than 255 characters");
-        }
-        return None;
+    let id = id
+        .split(['\t', '\n'])
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    if id.len() > 255 {
+        return fail("@RG:ID is longer than 255 characters");
     }
-    *BWA_RG_ID.write().expect("bwa_rg_id lock") = id.to_string();
-    BWA_RG_ID_NONEMPTY.store(true, Ordering::Relaxed);
-    Some(rg_line)
+    Ok((rg_line, id))
 }
 
 /// Append a user-supplied SAM header line to the accumulated header.
@@ -723,14 +707,12 @@ mod tests {
     use super::{
         bseq_classify, bseq_read_one_fasta_file, bseq_read_orig, bwa_escape, bwa_fill_scmat,
         bwa_gen_cigar, bwa_gen_cigar2, bwa_insert_header, bwa_print_sam_hdr, bwa_set_rg,
-        kseq2bseq1, trim_readno, BWA_PG, BWA_RG_ID, BWA_VERBOSE,
+        kseq2bseq1, trim_readno, BWA_PG, BWA_VERBOSE,
     };
     use crate::bwa_mem2::bntseq::{bntann1_t, bntseq_t};
     use crate::bwa_mem2::bwa::bseq1_t;
     use crate::bwa_mem2::kseq::{kseq_read, kseq_t};
     use crate::bwa_mem2::kstring::kstring_t;
-    use crate::bwa_mem2::utils::{err_fclose, err_xopen_core};
-    use std::fs;
     use std::sync::atomic::Ordering;
 
     fn pack_seq(seq: &[u8]) -> Vec<u8> {
@@ -836,9 +818,9 @@ mod tests {
     #[test]
     fn kseq2bseq1_copies_current_record_fields() {
         let mut ks = kseq_t::from_text("@read0 desc\nACGT\n+\nIIII\n");
-        assert_eq!(kseq_read(&mut ks), 4);
+        assert_eq!(kseq_read(&mut ks).unwrap(), Some(4));
         let mut out = bseq1_t::default();
-        kseq2bseq1(&mut ks, &mut out);
+        kseq2bseq1(&ks, &mut out).unwrap();
         assert_eq!(out.name.as_deref(), Some("read0"));
         assert_eq!(out.comment.as_deref(), Some("desc"));
         assert_eq!(out.seq.as_deref(), Some("ACGT"));
@@ -847,12 +829,43 @@ mod tests {
     }
 
     #[test]
+    fn a_read_without_a_name_gets_a_star() {
+        let mut ks = kseq_t::from_text("@ comment\nACGT\n+\nIIII\n");
+        crate::bwa_mem2::kseq::kseq_read(&mut ks).unwrap();
+        let mut read = bseq1_t::default();
+        super::kseq2bseq1(&ks, &mut read).unwrap();
+        assert_eq!(read.name.as_deref(), Some("*"));
+    }
+
+    #[test]
+    fn bseq_read_orig_ends_early_after_a_failure() {
+        use std::sync::atomic::AtomicBool;
+        let mut ks = kseq_t::from_text("@a\nACGT\n+\nIIII\n@b\nACGT\n+\nIIII\n");
+        let (mut n, mut size) = (0, 0);
+        let stop = AtomicBool::new(true);
+        let seqs = bseq_read_orig(1000, &mut n, &mut ks, None, &mut size, &stop).unwrap();
+        assert!(seqs.is_empty());
+        // Only one record was read.
+        let stop = AtomicBool::new(false);
+        let seqs = bseq_read_orig(1000, &mut n, &mut ks, None, &mut size, &stop).unwrap();
+        assert_eq!(seqs.len(), 1);
+    }
+
+    #[test]
     fn bseq_read_orig_preserves_pair_chunking_and_trimmed_names() {
         let mut ks1 = kseq_t::from_text("@pairA/1\nACGT\n+\nIIII\n@pairB/1\nTT\n+\nJJ\n");
         let mut ks2 = kseq_t::from_text("@pairA/2\nTGCA\n+\nHHHH\n@pairB/2\nAA\n+\nKK\n");
         let mut n = 0;
         let mut size = 0;
-        let seqs = bseq_read_orig(5, &mut n, &mut ks1, Some(&mut ks2), &mut size);
+        let seqs = bseq_read_orig(
+            5,
+            &mut n,
+            &mut ks1,
+            Some(&mut ks2),
+            &mut size,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(n, 2);
         assert_eq!(size, 8);
         assert_eq!(seqs.len(), 2);
@@ -866,7 +879,13 @@ mod tests {
     fn bseq_read_one_fasta_file_reads_all_records_from_text() {
         let mut n = 0;
         let mut size = 0;
-        let seqs = bseq_read_one_fasta_file(100, &mut n, ">r0\nACGT\n>r1 note\nTT\n", &mut size);
+        let seqs = bseq_read_one_fasta_file(
+            100,
+            &mut n,
+            Box::new(&b">r0\nACGT\n>r1 note\nTT\n"[..]),
+            &mut size,
+        )
+        .unwrap();
         assert_eq!(n, 2);
         assert_eq!(size, 6);
         assert_eq!(seqs[0].name.as_deref(), Some("r0"));
@@ -983,10 +1002,12 @@ mod tests {
 
     #[test]
     fn bwa_set_rg_extracts_id_and_returns_escaped_line() {
-        BWA_VERBOSE.store(3, Ordering::Relaxed);
-        let rg = bwa_set_rg(r"@RG\tID:foo\tSM:bar").expect("rg");
-        assert_eq!(rg, "@RG\tID:foo\tSM:bar");
-        assert_eq!(&*BWA_RG_ID.read().expect("lock"), "foo");
+        let (line, id) = bwa_set_rg(r"@RG\tID:foo\tSM:bar").expect("rg");
+        assert_eq!(line, "@RG\tID:foo\tSM:bar");
+        assert_eq!(id, "foo");
+        for bad in ["RG", r"@RG\tSM:bar"] {
+            assert!(bwa_set_rg(bad).is_err());
+        }
     }
 
     #[test]
@@ -998,8 +1019,6 @@ mod tests {
 
     #[test]
     fn bwa_print_sam_hdr_emits_sq_lines_header_and_pg() {
-        let path = temp_path("hdr");
-        let mut fp = err_xopen_core("test", path.to_str().expect("utf8"), "w");
         *BWA_PG.lock().expect("lock") = Some("@PG\tID:bwa-mem2\n".to_string());
         BWA_VERBOSE.store(3, Ordering::Relaxed);
         let bns = bntseq_t {
@@ -1020,14 +1039,13 @@ mod tests {
             ],
             ..Default::default()
         };
-        bwa_print_sam_hdr(&bns, Some("@HD\tVN:1.6"), &mut fp);
-        assert_eq!(err_fclose(fp), 0);
-        let text = fs::read_to_string(&path).expect("read");
+        let mut out = Vec::new();
+        bwa_print_sam_hdr(&bns, Some("@HD\tVN:1.6"), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
         assert!(text.contains("@SQ\tSN:chr1\tLN:10\n"));
         assert!(text.contains("@SQ\tSN:alt1\tLN:7\tAH:*\n"));
         assert!(text.contains("@HD\tVN:1.6\n"));
         assert!(text.contains("@PG\tID:bwa-mem2\n"));
-        let _ = fs::remove_file(path);
         *BWA_PG.lock().expect("lock") = None;
     }
 }

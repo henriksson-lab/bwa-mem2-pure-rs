@@ -23,7 +23,7 @@ if [[ "$RUN_CPP" == "1" && ! -x "$CPP_BIN" ]]; then
   exit 1
 fi
 
-CARGO_NET_OFFLINE=true TMPDIR="$TMPDIR" cargo build --release --bin bwa-mem2-rs
+CARGO_NET_OFFLINE=true TMPDIR="$TMPDIR" cargo build --release --features cli --bin bwa-mem2-rs
 
 body_path() {
   local sam="$1"

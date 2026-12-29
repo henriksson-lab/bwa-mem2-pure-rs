@@ -7,13 +7,14 @@
 
 //! Port of `bwa-mem2/src/bwtindex.cpp`.
 
-use crate::bwa_mem2::bntseq::{bns_fasta2bntseq, gzip_or_plain_reader_from_read};
+use crate::bwa_mem2::bntseq::bns_fasta2bntseq;
 use crate::bwa_mem2::fmi_search::FMI_search;
-use std::fs::File;
-use std::io::{BufReader, Read};
+use crate::error::{Error, Result};
 use std::time::Instant;
 
 // --- bwtindex.cpp ---
+
+const USAGE: &str = "Usage: bwa-mem2 index [-p prefix] <in.fasta>";
 
 /// The "index" subcommand entry point (parses `-p prefix` then calls
 /// `bwa_idx_build`). Mirrors `bwa_index` in `bwa-mem2/src/bwtindex.cpp`.
@@ -31,10 +32,12 @@ pub fn bwa_index(argv: &[String]) -> i32 {
         } else if !end_options && argv[i] == "-p" {
             i += 1;
             if i >= argv.len() {
+                eprintln!("[E::bwa_index] option '-p' needs a value\n{USAGE}");
                 return 1;
             }
             prefix = Some(argv[i].clone());
         } else if !end_options && argv[i].starts_with('-') && argv[i] != "-" {
+            eprintln!("[E::bwa_index] unknown option '{}'\n{USAGE}", argv[i]);
             return 1;
         } else if fa.is_none() {
             fa = Some(argv[i].clone());
@@ -46,12 +49,22 @@ pub fn bwa_index(argv: &[String]) -> i32 {
     }
 
     let Some(fa) = fa else {
-        eprintln!("Usage: bwa-mem2 index [-p prefix] <in.fasta>");
+        eprintln!("{USAGE}");
         return 1;
     };
 
     let prefix = prefix.unwrap_or_else(|| fa.clone());
-    bwa_idx_build(&fa, &prefix)
+    let t = Instant::now();
+    match bwa_idx_build(&fa, &prefix) {
+        Ok(()) => {
+            eprintln!("[bwa_index] {:.2} sec", t.elapsed().as_secs_f32());
+            0
+        }
+        Err(err) => {
+            eprintln!("[E::bwa_index] {err}");
+            1
+        }
+    }
 }
 
 /// Pack the FASTA at `fa` into the `<prefix>.pac`/`.ann`/`.amb` triplet and
@@ -63,26 +76,31 @@ pub fn bwa_index(argv: &[String]) -> i32 {
 /// * `fa` - path to the input FASTA (gzip auto-detected by stream magic).
 /// * `prefix` - output index prefix.
 #[doc = "Original function: bwa_idx_build:61"]
-pub fn bwa_idx_build(fa: &str, prefix: &str) -> i32 {
+pub fn bwa_idx_build(fa: &str, prefix: &str) -> Result<()> {
     // Nucleotide indexing: pack the FASTA into a .pac/.ann/.amb triplet, then
     // build the FM-index over it.
-    let input: Box<dyn Read> = if fa == "-" {
-        Box::new(std::io::stdin())
-    } else {
-        Box::new(File::open(fa).unwrap_or_else(|e| panic!("fail to open file '{fa}' : {e}")))
-    };
-    let reader: Box<dyn Read> = gzip_or_plain_reader_from_read(input)
-        .unwrap_or_else(|e| panic!("fail to open file '{fa}' : {e}"));
-
-    let t = Instant::now();
-    eprint!("[bwa_index] Pack FASTA... ");
-    let _l_pac = bns_fasta2bntseq(BufReader::new(reader), prefix, 1);
-    eprintln!("{:.2} sec", t.elapsed().as_secs_f32());
-
-    let mut fmi = FMI_search::ctor(prefix);
-    let rc = fmi.build_index();
-    fmi.dtor();
-    rc
+    let reader = crate::input::open(fa)?;
+    // Unless it ends normally, this must not leave files of an older index next to the new ones.
+    // They are emptied, since the directory may not be writable, or they may be links.
+    for suffix in ["0123", "bwt.2bit.64"] {
+        let path = format!("{prefix}.{suffix}");
+        let file = std::fs::OpenOptions::new().write(true).open(&path);
+        match file.and_then(|file| file.set_len(0)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(Error::io(format!("failed to replace '{path}'"), e));
+            }
+            _ => {}
+        }
+    }
+    bns_fasta2bntseq(reader, prefix, 1).map_err(|e| match e {
+        Error::InvalidReference(what) => Error::InvalidReference(format!("{what}, in `{fa}`")),
+        Error::Io { context, source } => {
+            // The packing does not know what it reads.
+            Error::io(context.replace("`reference`", &format!("`{fa}`")), source)
+        }
+        e => e,
+    })?;
+    FMI_search::ctor(prefix).build_index()
 }
 
 #[cfg(test)]
@@ -113,16 +131,32 @@ mod tests {
         let prefix = dir.join("idx");
         fs::write(&fasta, b">chr1\nACGT\n").expect("write fasta");
 
-        assert_eq!(
-            bwa_idx_build(
-                fasta.to_str().expect("utf8"),
-                prefix.to_str().expect("utf8"),
-            ),
-            0
-        );
+        bwa_idx_build(
+            fasta.to_str().expect("utf8"),
+            prefix.to_str().expect("utf8"),
+        )
+        .unwrap();
         assert!(std::path::Path::new(&format!("{}.pac", prefix.display())).is_file());
         assert!(std::path::Path::new(&format!("{}.bwt.2bit.64", prefix.display())).is_file());
         fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn failed_build_leaves_no_older_index() {
+        let dir = temp_dir();
+        let fasta = dir.join("ref.fa");
+        let (fasta, prefix) = (fasta.to_str().unwrap(), dir.join("idx"));
+        let prefix = prefix.to_str().unwrap();
+        fs::write(fasta, b">chr1\nACGTTGCA\n").unwrap();
+        bwa_idx_build(fasta, prefix).unwrap();
+        bwa_idx_build(fasta, prefix).unwrap();
+        fs::write(fasta, b"").unwrap();
+        assert!(bwa_idx_build(fasta, prefix).is_err());
+        for suffix in ["0123", "bwt.2bit.64"] {
+            let len = fs::metadata(format!("{prefix}.{suffix}")).unwrap().len();
+            assert_eq!(len, 0, "{suffix}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -134,13 +168,11 @@ mod tests {
         gz.write_all(b">chr1\nACGT\n").expect("write gz");
         fs::write(&fasta, gz.finish().expect("finish gz")).expect("write fasta");
 
-        assert_eq!(
-            bwa_idx_build(
-                fasta.to_str().expect("utf8"),
-                prefix.to_str().expect("utf8"),
-            ),
-            0
-        );
+        bwa_idx_build(
+            fasta.to_str().expect("utf8"),
+            prefix.to_str().expect("utf8"),
+        )
+        .unwrap();
         assert!(std::path::Path::new(&format!("{}.pac", prefix.display())).is_file());
         fs::remove_dir_all(&dir).expect("cleanup");
     }

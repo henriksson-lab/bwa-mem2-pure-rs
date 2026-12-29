@@ -16,6 +16,7 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
+          - ubuntu-24.04-arm
           - macos-15-intel
           - windows-latest
 
@@ -39,9 +40,19 @@ jobs:
       - name: Compile tests
         run: cargo test --features cli --all-targets --no-run
 
+      - name: Run tests
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --features cli
+          cargo test --features cli,validateinput index
+
+      # Every level must give the same output.
+      - name: Run tests with less vector instructions
+        if: matrix.os == 'ubuntu-latest'
+        run: BWA_MEM2_SIMD=sse42 cargo test --features cli mem
+
       - name: Build release binary
         run: cargo build --features cli --release --bin bwa-mem2-rs
-
 
       - name: Check Apple Silicon
         if: runner.os == 'macOS'

@@ -3,11 +3,11 @@ use std::path::PathBuf;
 
 use bwa_mem2_pure_rs::mem_api::{MemAligner, MemReadPair};
 
-fn main() -> Result<(), String> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let index_prefix = env::args_os()
         .nth(1)
         .map(PathBuf::from)
-        .ok_or_else(|| "usage: cargo run --example mem_api -- <index-prefix>".to_string())?;
+        .ok_or("usage: cargo run --example mem_api -- <index-prefix>")?;
 
     let mut aligner = MemAligner::builder(&index_prefix).threads(2).build()?;
 

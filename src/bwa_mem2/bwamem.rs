@@ -9,10 +9,10 @@
 
 use crate::bwa_mem2::bandedswa::{BandedPairWiseSW, SeqPair};
 use crate::bwa_mem2::bntseq::{bns_depos, bns_intv2rid, bns_pos2rid, bntseq_t};
-use crate::bwa_mem2::bwa::{bseq1_t, bwa_fill_scmat, bwa_gen_cigar2, BWA_VERBOSE};
+use crate::bwa_mem2::bwa::{bseq1_t, bwa_fill_scmat, bwa_gen_cigar2};
 use crate::bwa_mem2::bwamem_extra::mem_gen_alt;
 use crate::bwa_mem2::bwamem_pair::{
-    mem_pestat, mem_sam_pe_batch, mem_sam_pe_batch_post, mem_sam_pe_batch_pre,
+    mem_pestat, mem_sam_pe, mem_sam_pe_batch, mem_sam_pe_batch_post, mem_sam_pe_batch_pre,
 };
 use crate::bwa_mem2::bwt::bwtintv_v;
 use crate::bwa_mem2::fastmap::load_reference_genome;
@@ -22,11 +22,12 @@ use crate::bwa_mem2::kstring::{
 };
 use crate::bwa_mem2::ksw::{ksw_align2, kswr_t, KSW_XBYTE, KSW_XSTART};
 use crate::bwa_mem2::r#macro::{BATCH_SIZE, SEEDS_PER_CHAIN};
+use crate::bwa_mem2::utils::cputime;
 use crate::bwa_mem2::utils::hash_64;
+use crate::error::{Error, Result};
 use rayon::{scope, ThreadPoolBuilder};
 use std::cell::Cell;
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Mutex;
 
 // --- bwamem.h ---
 
@@ -95,29 +96,24 @@ pub struct mem_alnreg_v {
     pub a: Vec<mem_alnreg_t>,
 }
 
+/// Working memory of one thread, kept between batches.
 #[doc = "Original struct: mem_cache (bwa-mem2/src/bwamem.h)"]
 #[derive(Debug, Default, Clone)]
 pub struct mem_cache {
-    pub seqPairArrayAux: Vec<Vec<SeqPair>>,
-    pub seqPairArrayLeft128: Vec<Vec<SeqPair>>,
-    pub seqPairArrayRight128: Vec<Vec<SeqPair>>,
-    pub wsize: Vec<i64>,
-    pub wsize_buf_ref: Vec<i64>,
-    pub wsize_buf_qer: Vec<i64>,
-    pub seqBufLeftRef: Vec<Vec<u8>>,
-    pub seqBufRightRef: Vec<Vec<u8>>,
-    pub seqBufLeftQer: Vec<Vec<u8>>,
-    pub seqBufRightQer: Vec<Vec<u8>>,
-    pub aln: Vec<Vec<kswr_t>>,
-    pub matchArray: Vec<Vec<SMEM>>,
-    pub min_intv_ar: Vec<Vec<i32>>,
-    pub rid: Vec<Vec<i32>>,
-    pub lim: Vec<Vec<i32>>,
-    pub query_pos_ar: Vec<Vec<i16>>,
-    pub enc_qdb: Vec<Vec<u8>>,
-    pub wsize_mem: Vec<i64>,
-    pub wsize_mem_s: Vec<i64>,
-    pub wsize_mem_r: Vec<i64>,
+    pub seqPairArrayAux: Vec<SeqPair>,
+    pub seqPairArrayLeft128: Vec<SeqPair>,
+    pub seqPairArrayRight128: Vec<SeqPair>,
+    pub seqBufLeftRef: Vec<u8>,
+    pub seqBufRightRef: Vec<u8>,
+    pub seqBufLeftQer: Vec<u8>,
+    pub seqBufRightQer: Vec<u8>,
+    pub aln: Vec<kswr_t>,
+    pub matchArray: Vec<SMEM>,
+    pub min_intv_ar: Vec<i32>,
+    pub rid: Vec<i32>,
+    pub lim: Vec<i32>,
+    pub query_pos_ar: Vec<i16>,
+    pub enc_qdb: Vec<u8>,
 }
 
 #[doc = "Original struct: mem_chain_t (bwa-mem2/src/bwamem.h)"]
@@ -137,119 +133,50 @@ pub struct mem_chain_t {
     pub seeds: ChainSeeds,
 }
 
-#[derive(Debug, Default, Clone)]
-pub struct ChainSeeds {
-    ptr: *mut mem_seed_t,
-    overflow: Vec<mem_seed_t>,
-}
-
-unsafe impl Send for ChainSeeds {}
-unsafe impl Sync for ChainSeeds {}
-
-impl PartialEq for ChainSeeds {
-    fn eq(&self, other: &Self) -> bool {
-        if self.ptr == other.ptr && self.overflow.is_empty() && other.overflow.is_empty() {
-            true
-        } else {
-            self.overflow == other.overflow
-        }
-    }
-}
+/// The seeds of a chain. Upstream takes them from a shared buffer and moves to the heap when a
+/// chain outgrows its share. Here every chain owns its seeds.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ChainSeeds(Vec<mem_seed_t>);
 
 impl ChainSeeds {
     #[inline]
-    fn arena(ptr: *mut mem_seed_t) -> Self {
-        Self {
-            ptr,
-            overflow: Vec::new(),
-        }
-    }
-
-    #[inline]
     fn from_owned(seeds: Vec<mem_seed_t>) -> Self {
-        Self {
-            ptr: std::ptr::null_mut(),
-            overflow: seeds,
-        }
-    }
-
-    #[inline]
-    fn is_overflow(&self) -> bool {
-        !self.overflow.is_empty()
+        Self(seeds)
     }
 
     #[inline]
     fn as_slice(&self, n: usize) -> &[mem_seed_t] {
-        if self.is_overflow() || self.ptr.is_null() {
-            &self.overflow[..n.min(self.overflow.len())]
-        } else {
-            unsafe { std::slice::from_raw_parts(self.ptr, n) }
-        }
-    }
-
-    #[inline]
-    fn as_mut_slice(&mut self, n: usize) -> &mut [mem_seed_t] {
-        if self.is_overflow() || self.ptr.is_null() {
-            let len = n.min(self.overflow.len());
-            &mut self.overflow[..len]
-        } else {
-            unsafe { std::slice::from_raw_parts_mut(self.ptr, n) }
-        }
+        &self.0[..n]
     }
 
     #[inline]
     fn first(&self) -> &mem_seed_t {
-        &self.as_slice(1)[0]
+        &self.0[0]
     }
 
     #[inline]
     fn get(&self, idx: usize, n: usize) -> &mem_seed_t {
-        &self.as_slice(n)[idx]
+        &self.0[..n][idx]
     }
 
     #[inline]
     fn get_mut(&mut self, idx: usize, n: usize) -> &mut mem_seed_t {
-        &mut self.as_mut_slice(n)[idx]
+        &mut self.0[..n][idx]
     }
 
     #[inline]
-    fn grow_from_arena(&mut self, n: usize, new_cap: usize) {
-        if self.is_overflow() {
-            if self.overflow.capacity() < new_cap {
-                self.overflow.reserve(new_cap - self.overflow.capacity());
-            }
-            return;
-        }
-        let mut owned = Vec::with_capacity(new_cap);
-        owned.extend_from_slice(self.as_slice(n));
-        self.overflow = owned;
-        self.ptr = std::ptr::null_mut();
-    }
-
-    #[inline]
-    fn push_or_set(&mut self, used: usize, n: usize, seed: mem_seed_t) {
-        if self.is_overflow() || self.ptr.is_null() {
-            if used == self.overflow.len() {
-                self.overflow.push(seed);
-            } else {
-                self.overflow[used] = seed;
-            }
-        } else {
-            unsafe {
-                self.ptr.add(used).write(seed);
-            }
-            let _ = n;
-        }
+    fn push(&mut self, seed: mem_seed_t) {
+        self.0.push(seed);
     }
 
     #[inline]
     fn iter(&self, n: usize) -> std::slice::Iter<'_, mem_seed_t> {
-        self.as_slice(n).iter()
+        self.0[..n].iter()
     }
 
     #[inline]
     fn len(&self) -> usize {
-        self.overflow.len()
+        self.0.len()
     }
 }
 
@@ -257,7 +184,7 @@ impl std::ops::Index<usize> for ChainSeeds {
     type Output = mem_seed_t;
 
     fn index(&self, index: usize) -> &Self::Output {
-        &self.overflow[index]
+        &self.0[index]
     }
 }
 
@@ -270,43 +197,76 @@ pub struct mem_chain_v {
     pub a: Vec<mem_chain_t>,
 }
 
+/// The options of `mem`. Start from [`MemAligner::opt_mut`](crate::mem_api::MemAligner::opt_mut):
+/// the `Default` is all zeros, as upstream uses it, and is not accepted.
 #[doc = "Original struct: mem_opt_t (bwa-mem2/src/bwamem.h)"]
 #[derive(Debug, Clone)]
 pub struct mem_opt_t {
+    /// `-A`. Unlike the command line, setting it does not scale the penalties and `T`.
     pub a: i32,
+    /// `-B`
     pub b: i32,
+    /// `-O`, for deletions
     pub o_del: i32,
+    /// `-E`, for deletions
     pub e_del: i32,
+    /// `-O`, for insertions
     pub o_ins: i32,
+    /// `-E`, for insertions
     pub e_ins: i32,
+    /// `-U`
     pub pen_unpaired: i32,
+    /// `-L`, at the 5' end
     pub pen_clip5: i32,
+    /// `-L`, at the 3' end
     pub pen_clip3: i32,
+    /// `-w`
     pub w: i32,
+    /// `-d`
     pub zdrop: i32,
+    /// `-y`
     pub max_mem_intv: u64,
+    /// `-T`
     pub T: i32,
+    /// The `MEM_F_*` flags
     pub flag: i32,
+    /// `-k`
     pub min_seed_len: i32,
+    /// `-W`
     pub min_chain_weight: i32,
+    /// `-N`
     pub max_chain_extend: i32,
+    /// `-r`
     pub split_factor: f32,
+    /// `-s`
     pub split_width: i32,
+    /// `-c`
     pub max_occ: i32,
+    /// `-G`
     pub max_chain_gap: i32,
+    /// `-t`
     pub n_threads: i32,
+    /// Bases per thread in a batch, see [`batch_bases`](crate::mem_api::MemAligner::batch_bases)
     pub chunk_size: i64,
+    /// `-X`
     pub mask_level: f32,
+    /// `-D`
     pub drop_ratio: f32,
     pub XA_drop_ratio: f32,
     pub mask_level_redun: f32,
     pub mapQ_coef_len: f32,
     pub mapQ_coef_fac: i32,
     pub max_ins: i32,
+    /// `-m`
     pub max_matesw: i32,
+    /// `-h`
     pub max_XA_hits: i32,
+    /// `-h`, for ALT hits
     pub max_XA_hits_alt: i32,
+    /// Computed from `a` and `b`. Other values are overwritten.
     pub mat: [i8; 25],
+    /// Written to every record as `RG:Z` unless empty. A global (`bwa_rg_id`) upstream.
+    pub rg_id: String,
 }
 
 impl Default for mem_opt_t {
@@ -346,7 +306,82 @@ impl Default for mem_opt_t {
             max_XA_hits: 0,
             max_XA_hits_alt: 0,
             mat: [0; 25],
+            rg_id: String::new(),
         }
+    }
+}
+
+impl mem_opt_t {
+    /// Check that the alignment can be computed with these options, and bring `mat` in line with
+    /// `a` and `b`.
+    ///
+    /// The bounds only exclude what would overflow or never end. Upstream checks nothing.
+    pub(crate) fn validate(&mut self) -> Result<()> {
+        const MAX_PENALTY: i32 = 10_000;
+        const MAX_SCORE: i32 = 1 << 20;
+        const MAX_COUNT: i32 = 1 << 30;
+        let int = |name: &str, value: i64, min: i64, max: i64| {
+            if (min..=max).contains(&value) {
+                return Ok(());
+            }
+            Err(Error::InvalidOption(format!(
+                "the {name} must be from {min} to {max}, not {value}"
+            )))
+        };
+        for (name, value, min, max) in [
+            ("match score", self.a, 1, 127),
+            ("mismatch penalty", self.b, 0, 127),
+            ("deletion open penalty", self.o_del, 0, MAX_PENALTY),
+            ("insertion open penalty", self.o_ins, 0, MAX_PENALTY),
+            ("deletion extension penalty", self.e_del, 1, MAX_PENALTY),
+            ("insertion extension penalty", self.e_ins, 1, MAX_PENALTY),
+            ("5' clipping penalty", self.pen_clip5, -MAX_SCORE, MAX_SCORE),
+            ("3' clipping penalty", self.pen_clip3, -MAX_SCORE, MAX_SCORE),
+            ("unpaired penalty", self.pen_unpaired, -MAX_SCORE, MAX_COUNT),
+            ("band width", self.w, 0, 1 << 26),
+            ("minimum seed length", self.min_seed_len, 1, i16::MAX.into()),
+            ("minimum chain weight", self.min_chain_weight, 0, MAX_COUNT),
+            (
+                "maximum number of chains",
+                self.max_chain_extend,
+                0,
+                i32::MAX,
+            ),
+            ("maximum chain gap", self.max_chain_gap, 0, MAX_COUNT),
+            ("seed occurrence limit", self.max_occ, 1, 1 << 20),
+            ("split width", self.split_width, 0, i32::MAX - 1),
+            ("maximum insert size", self.max_ins, 0, MAX_COUNT),
+            ("number of threads", self.n_threads, 1, 4096),
+        ] {
+            int(name, value.into(), min.into(), max.into())?;
+        }
+        int("batch size", self.chunk_size, 1, 1 << 40)?;
+        if self.max_mem_intv > i32::MAX as u64 {
+            return Err(Error::InvalidOption(
+                "the third-round seeding limit is too large".into(),
+            ));
+        }
+        for (name, value) in [
+            ("split factor", self.split_factor),
+            ("mask level", self.mask_level),
+            ("drop ratio", self.drop_ratio),
+            ("XA drop ratio", self.XA_drop_ratio),
+            ("redundancy level", self.mask_level_redun),
+            ("mapping quality length", self.mapQ_coef_len),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(Error::InvalidOption(format!(
+                    "the {name} must be a positive number, not {value}"
+                )));
+            }
+        }
+        if self.rg_id.contains(|c: char| c.is_control()) {
+            return Err(Error::InvalidOption(
+                "the read group ID contains control characters".into(),
+            ));
+        }
+        bwa_fill_scmat(self.a, self.b, &mut self.mat);
+        Ok(())
     }
 }
 
@@ -389,15 +424,16 @@ pub struct worker_t {
     pub regs: Vec<mem_alnreg_v>,
     pub n_processed: i64,
     pub chain_ar: Vec<mem_chain_v>,
-    pub mmc: mem_cache,
-    pub seedBuf: Vec<mem_seed_t>,
-    pub seedBufSize: i64,
-    pub auxSeedBuf: Vec<mem_seed_t>,
-    pub auxSeedBufSize: i64,
+    /// One per thread.
+    pub mmc: Vec<mem_cache>,
     pub ref_string: Vec<u8>,
     pub nthreads: i16,
     pub nreads: i32,
     pub fmi: Option<FMI_search>,
+    /// Started for the first batch that needs it.
+    pub(crate) pool: Option<rayon::ThreadPool>,
+    /// Whether to print the progress and the insert sizes to stderr, as the command line does.
+    pub(crate) messages: bool,
 }
 
 #[doc = "Original function: abc:114"]
@@ -407,30 +443,44 @@ pub(crate) fn abc() {
 
 // --- bwamem.cpp ---
 
-const PATCH_MAX_R_BW: f64 = 0.05;
-const PATCH_MIN_SC_RATIO: f64 = 0.90;
+// These are `float` upstream, which decides some borderline cases.
+const PATCH_MAX_R_BW: f32 = 0.05;
+const PATCH_MIN_SC_RATIO: f32 = 0.90;
 const MEM_SHORT_EXT: i32 = 50;
 const MEM_SHORT_LEN: i32 = 200;
-const MEM_HSP_COEF: f64 = 1.1;
-const MEM_MINSC_COEF: f64 = 5.5;
-const MEM_SEEDSW_COEF: f64 = 0.05;
+const MEM_HSP_COEF: f32 = 1.1;
+const MEM_MINSC_COEF: f32 = 5.5;
+const MEM_SEEDSW_COEF: f32 = 0.05;
 const MAX_SEQ_LEN8: usize = 128;
 const MAX_SEQ_LEN16: usize = 32768;
 const MAX_BAND_TRY: i32 = 2;
+/// Extensions are run when their sequences take up about this much memory. Upstream always
+/// collects those of a whole chunk, which can take several GB if the reads are long.
+const MAX_EXTENSION_BYTES: u64 = 1 << 28;
 const H0_: i32 = -99;
 pub const AVG_SEEDS_PER_READ: usize = 64;
 const MEM_MAPQ_COEF: f64 = 30.0;
 const MEM_MAPQ_MAX: i32 = 60;
+/// Pair the reads up (set for two read files).
 pub const MEM_F_PE: i32 = 0x2;
-pub const MEM_F_PRIMARY5: i32 = 0x800;
+/// `-P`: skip pairing.
+pub const MEM_F_NOPAIRING: i32 = 0x4;
+/// `-a`: output all alignments.
 pub const MEM_F_ALL: i32 = 0x8;
+/// `-M`: mark shorter split hits as secondary.
 pub const MEM_F_NO_MULTI: i32 = 0x10;
-pub const MEM_F_KEEP_SUPP_MAPQ: i32 = 0x1000;
+/// `-S`: skip mate rescue.
+pub const MEM_F_NO_RESCUE: i32 = 0x20;
+/// `-V`: output the reference header in the `XR` tag.
 pub const MEM_F_REF_HDR: i32 = 0x100;
+/// `-Y`: use soft clipping for supplementary alignments.
 pub const MEM_F_SOFTCLIP: i32 = 0x200;
-
-static COMPUTE_POOLS: LazyLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// `-p`: smart pairing.
+pub const MEM_F_SMARTPE: i32 = 0x400;
+/// `-5`: for split alignments, take the one with the smallest query position as primary.
+pub const MEM_F_PRIMARY5: i32 = 0x800;
+/// `-q`: do not modify the mapping quality of supplementary alignments.
+pub const MEM_F_KEEP_SUPP_MAPQ: i32 = 0x1000;
 
 // 256-byte lookup table for ASCII-to-2-bit encoding. Replaces the per-char match in seq_to_nt4
 // — a single load + index in the inner loop instead of a chained-compare branch ladder. The
@@ -446,8 +496,6 @@ const NT4_LUT: [u8; 256] = {
     t[b'g' as usize] = 2;
     t[b'T' as usize] = 3;
     t[b't' as usize] = 3;
-    t[b'U' as usize] = 3;
-    t[b'u' as usize] = 3;
     t
 };
 
@@ -465,40 +513,6 @@ fn query_byte_to_nt4(c: u8) -> u8 {
         c
     } else {
         NT4_LUT[c as usize]
-    }
-}
-
-#[inline]
-fn clear_vec_with_cap<T>(v: &mut Vec<T>, keep_cap: usize) {
-    v.clear();
-    if v.capacity() > keep_cap {
-        v.shrink_to(keep_cap);
-    }
-}
-
-const KEEP_REG_CAP: usize = 16;
-const KEEP_CHAIN_CAP: usize = 16;
-
-#[inline]
-fn take_seeds_buf(seed_buf: *mut mem_seed_t, seed_buf_count: &mut usize) -> ChainSeeds {
-    let ptr = unsafe { seed_buf.add(*seed_buf_count) };
-    *seed_buf_count += SEEDS_PER_CHAIN;
-    ChainSeeds::arena(ptr)
-}
-
-#[inline]
-fn clear_chain_a_pooled(v: &mut Vec<mem_chain_t>, keep_cap: usize) {
-    v.clear();
-    if v.capacity() > keep_cap {
-        v.shrink_to(keep_cap);
-    }
-}
-
-#[inline]
-fn trim_allocator_rss() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        libc::malloc_trim(0);
     }
 }
 
@@ -557,31 +571,33 @@ fn debug_timings() -> bool {
     *FLAG.get_or_init(|| std::env::var_os("BWA_MEM2_RS_TIMINGS").is_some())
 }
 
-#[derive(Clone, Copy)]
-struct WorkerPtr(*mut worker_t);
-
-unsafe impl Send for WorkerPtr {}
-unsafe impl Sync for WorkerPtr {}
-
-impl WorkerPtr {
-    unsafe fn run(self, func: fn(&mut worker_t, i32, i32, i32), start: i32, len: i32, tid: i32) {
-        func(&mut *self.0, start, len, tid);
-    }
+/// What all threads read while they work on a batch.
+pub(crate) struct worker_shared<'a> {
+    opt: &'a mem_opt_t,
+    fmi: &'a FMI_search,
+    ref_string: &'a [u8],
+    pes: &'a [mem_pestat_t; 4],
+    n_processed: i64,
 }
 
-fn compute_pool(nthreads: usize) -> Arc<rayon::ThreadPool> {
-    let mut pools = COMPUTE_POOLS.lock().expect("compute pool cache");
-    pools
-        .entry(nthreads)
-        .or_insert_with(|| {
-            Arc::new(
-                ThreadPoolBuilder::new()
-                    .num_threads(nthreads)
-                    .build()
-                    .expect("rayon thread pool"),
+/// The reads one thread works on.
+pub(crate) struct worker_chunk<'a> {
+    seqid: usize,
+    seqs: &'a mut [bseq1_t],
+    regs: &'a mut [mem_alnreg_v],
+    chain_ar: &'a mut [mem_chain_v],
+}
+
+fn compute_pool(nthreads: usize) -> Result<rayon::ThreadPool> {
+    ThreadPoolBuilder::new()
+        .num_threads(nthreads)
+        .build()
+        .map_err(|e| {
+            Error::io(
+                format!("failed to start {nthreads} threads"),
+                std::io::Error::other(e),
             )
         })
-        .clone()
 }
 
 pub fn with_current_rayon_pool<R>(f: impl FnOnce() -> R) -> R {
@@ -601,78 +617,84 @@ pub fn with_current_rayon_pool<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Run `func` over the first `n` reads, `BATCH_SIZE` at a time, on `worker.nthreads` threads.
+///
+/// As in upstream's `kt_for`, a thread that is done with its chunk takes the next one. The results
+/// do not depend on which thread that is.
 fn run_worker_chunks_parallel(
     worker: &mut worker_t,
     n: i32,
-    func: fn(&mut worker_t, i32, i32, i32),
-) {
-    let n_usize = n.max(0) as usize;
-    if n_usize == 0 {
-        return;
-    }
+    func: fn(&worker_shared, &mut worker_chunk, &mut mem_cache),
+) -> Result<()> {
+    let n = n.max(0) as usize;
     let nthreads = worker.nthreads.max(1) as usize;
-    let chunk_size = BATCH_SIZE;
-    let nchunks = n_usize.div_ceil(chunk_size);
-    if nthreads <= 1 || nchunks <= 1 {
-        for chunk_idx in 0..nchunks {
-            let start = chunk_idx * chunk_size;
-            let end = (start + chunk_size).min(n_usize);
-            func(worker, start as i32, (end - start) as i32, 0);
+    if worker.regs.len() < n {
+        worker.regs.resize(n, mem_alnreg_v::default());
+    }
+    if worker.chain_ar.len() < n {
+        worker.chain_ar.resize(n, mem_chain_v::default());
+    }
+    worker.mmc.resize(nthreads, mem_cache::default());
+
+    let shared = worker_shared {
+        opt: worker.opt.as_deref().expect("worker opt"),
+        fmi: worker.fmi.as_ref().expect("worker fmi"),
+        ref_string: &worker.ref_string,
+        pes: &worker.pes,
+        n_processed: worker.n_processed,
+    };
+    let mut chunks = worker.seqs[..n]
+        .chunks_mut(BATCH_SIZE)
+        .zip(worker.regs.chunks_mut(BATCH_SIZE))
+        .zip(worker.chain_ar.chunks_mut(BATCH_SIZE))
+        .enumerate()
+        .map(|(i, ((seqs, regs), chain_ar))| worker_chunk {
+            seqid: i * BATCH_SIZE,
+            regs: &mut regs[..seqs.len()],
+            chain_ar: &mut chain_ar[..seqs.len()],
+            seqs,
+        });
+    if nthreads == 1 || n <= BATCH_SIZE {
+        for mut chunk in chunks {
+            func(&shared, &mut chunk, &mut worker.mmc[0]);
         }
-        return;
+        return Ok(());
     }
 
-    let worker_ptr = WorkerPtr(worker as *mut worker_t);
+    let pool = if USE_CURRENT_RAYON_POOL.with(Cell::get) {
+        None
+    } else {
+        let current = worker.pool.take();
+        let current = current.filter(|pool| pool.current_num_threads() == nthreads);
+        Some(&*worker.pool.insert(match current {
+            Some(pool) => pool,
+            None => compute_pool(nthreads)?,
+        }))
+    };
+    let chunks = Mutex::new(&mut chunks);
+    let next = || {
+        chunks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next()
+    };
+    let caches = &mut worker.mmc;
     let run_chunks = || {
         scope(|s| {
-            for tid in 0..nthreads {
-                s.spawn(move |_| {
-                    let mut chunk_idx = tid;
-                    while chunk_idx < nchunks {
-                        let start = chunk_idx * chunk_size;
-                        let end = (start + chunk_size).min(n_usize);
-                        unsafe {
-                            // Chunks are disjoint in read-space, and `tid` selects distinct
-                            // per-thread scratch lanes in `mem_cache`, matching the original kt_for boundary.
-                            worker_ptr.run(func, start as i32, (end - start) as i32, tid as i32);
-                        }
-                        chunk_idx += nthreads;
+            for mmc in caches {
+                s.spawn(|_| {
+                    while let Some(mut chunk) = next() {
+                        func(&shared, &mut chunk, mmc);
                     }
                 });
             }
         });
     };
-    if USE_CURRENT_RAYON_POOL.with(Cell::get) {
-        run_chunks();
-    } else {
-        let pool = compute_pool(nthreads);
-        pool.install(run_chunks);
+    match pool {
+        Some(pool) => pool.install(run_chunks),
+        None => run_chunks(),
     }
-}
-
-fn ensure_mem_cache_thread_slots(mmc: &mut mem_cache, nthreads: usize) {
-    mmc.seqBufLeftRef.resize_with(nthreads, Vec::new);
-    mmc.seqBufLeftQer.resize_with(nthreads, Vec::new);
-    mmc.seqBufRightRef.resize_with(nthreads, Vec::new);
-    mmc.seqBufRightQer.resize_with(nthreads, Vec::new);
-    mmc.wsize_buf_ref.resize(nthreads, 0);
-    mmc.wsize_buf_qer.resize(nthreads, 0);
-
-    mmc.seqPairArrayAux.resize_with(nthreads, Vec::new);
-    mmc.seqPairArrayLeft128.resize_with(nthreads, Vec::new);
-    mmc.seqPairArrayRight128.resize_with(nthreads, Vec::new);
-    mmc.aln.resize_with(nthreads, Vec::new);
-    mmc.wsize.resize(nthreads, 0);
-
-    mmc.wsize_mem.resize(nthreads, 0);
-    mmc.wsize_mem_s.resize(nthreads, 0);
-    mmc.wsize_mem_r.resize(nthreads, 0);
-    mmc.matchArray.resize_with(nthreads, Vec::new);
-    mmc.min_intv_ar.resize_with(nthreads, Vec::new);
-    mmc.query_pos_ar.resize_with(nthreads, Vec::new);
-    mmc.enc_qdb.resize_with(nthreads, Vec::new);
-    mmc.rid.resize_with(nthreads, Vec::new);
-    mmc.lim.resize_with(nthreads, || vec![0; BATCH_SIZE + 32]);
+    Ok(())
 }
 
 #[inline(always)]
@@ -1121,11 +1143,23 @@ pub fn mem_patch_reg(
 
     if a.re < b.rb || a.qe < b.qb {
         // no overlap on query or on ref
-        if w > (opt.w << 1) || r >= PATCH_MAX_R_BW {
+        if w > (opt.w << 1) || r >= f64::from(PATCH_MAX_R_BW) {
             return 0; // the bandwidth or the relative bandwidth is too large
         }
-    } else if w > (opt.w << 2) || r >= PATCH_MAX_R_BW * 2.0 {
+    } else if w > (opt.w << 2) || r >= f64::from(PATCH_MAX_R_BW * 2.0) {
         // more permissive if overlapping on both ref and query
+        return 0;
+    }
+
+    // The gap that cannot be avoided costs more than all bases can score. Upstream goes on, and
+    // the cost can overflow.
+    let gap = (b.re - a.rb) - i64::from(b.qe - a.qb);
+    let gap_cost = match gap {
+        0 => 0,
+        1.. => i64::from(opt.o_del) + i64::from(opt.e_del) * gap,
+        _ => i64::from(opt.o_ins) - i64::from(opt.e_ins) * gap,
+    };
+    if i64::from(b.qe - a.qb) * i64::from(opt.a) <= gap_cost {
         return 0;
     }
 
@@ -1162,7 +1196,7 @@ pub fn mem_patch_reg(
     let r_s = ((((b.re - a.rb) as f64) / ((b.re - b.rb) + (a.re - a.rb)) as f64)
         * f64::from(b.score + a.score)
         + 0.499) as i32;
-    if score as f64 / f64::from(q_s.max(r_s)) < PATCH_MIN_SC_RATIO {
+    if score as f64 / f64::from(q_s.max(r_s)) < f64::from(PATCH_MIN_SC_RATIO) {
         return 0;
     }
     *w_out = w;
@@ -1358,11 +1392,8 @@ pub fn test_and_merge(
         // grow the chain
         if c.n == c.m {
             c.m <<= 1;
-            let want = c.m as usize;
-            c.seeds.grow_from_arena(c.n as usize, want);
         }
-        let used = c.n as usize;
-        c.seeds.push_or_set(used, c.n as usize, *p);
+        c.seeds.push(*p);
         c.n += 1;
         return 1;
     }
@@ -1666,6 +1697,34 @@ pub fn mem_print_chain(bns: &bntseq_t, chn: &[mem_chain_t]) -> String {
     out
 }
 
+/// What [`mem_chain_flt`] compares of a chain, kept close together for its inner loop.
+#[derive(Clone, Copy)]
+struct ChainSpan {
+    beg: i32,
+    end: i32,
+    w: u32,
+    is_alt: bool,
+    /// Index of the chain
+    idx: usize,
+    /// If this chain is on the primary assembly and `mem_chain_t::first` on an ALT contig: the first
+    /// shadowed chain on the primary assembly. The mapping quality does not consider hits on ALT
+    /// contigs. Upstream drops the chain, and the read seems to be unique.
+    first_pri: i32,
+}
+
+impl ChainSpan {
+    fn new(c: &mem_chain_t, idx: usize) -> Self {
+        Self {
+            beg: chn_beg(c),
+            end: chn_end(c),
+            w: c.w,
+            is_alt: c.is_alt != 0,
+            idx,
+            first_pri: -1,
+        }
+    }
+}
+
 // Thread-local kept-seeds buffer for mem_flt_chained_seeds (called ~250K times per 50K-read run).
 thread_local! {
     static MEM_FLT_CHAINED_KEPT: std::cell::RefCell<Vec<crate::bwa_mem2::bwamem::mem_seed_t>> =
@@ -1677,7 +1736,7 @@ thread_local! {
         Vec<mem_chain_t>,
         Vec<(usize, usize)>,
         Vec<mem_chain_t>,
-        Vec<usize>,
+        Vec<ChainSpan>,
         Vec<mem_chain_t>,
     )> = std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
 }
@@ -1702,37 +1761,24 @@ pub fn mem_flt_chained_seeds(
         let l_query = seq_[seqid].l_seq;
 
         let min_l = if opt.min_chain_weight != 0 {
-            MEM_HSP_COEF * f64::from(opt.min_chain_weight)
+            f64::from(MEM_HSP_COEF * opt.min_chain_weight as f32)
         } else {
-            MEM_MINSC_COEF * f64::from(l_query).ln()
+            f64::from(MEM_MINSC_COEF) * f64::from(l_query).ln()
         };
         let min_hsp_score = (f64::from(opt.a) * min_l + 0.499) as i32;
-        if min_l > MEM_SEEDSW_COEF * f64::from(l_query) {
+        if min_l > f64::from(MEM_SEEDSW_COEF * l_query as f32) {
             continue; // don't run the following for short reads
         }
 
-        let c_n_usize = c.n as usize; // c.n is i32, fits in usize for typical reads.
-        MEM_FLT_CHAINED_KEPT.with(|cell| {
-            let mut kept = cell.borrow_mut();
-            kept.clear();
-            kept.reserve(c_n_usize);
-            for mut s in c.seeds.iter(c_n_usize).copied() {
-                s.score = mem_seed_sw(opt, bns, pac, l_query, query, &s);
-                if s.score < 0 || s.score >= min_hsp_score {
-                    s.score = if s.score < 0 { s.len * opt.a } else { s.score };
-                    kept.push(s);
-                }
+        c.seeds.0.retain_mut(|s| {
+            s.score = mem_seed_sw(opt, bns, pac, l_query, query, s);
+            if s.score < 0 {
+                s.score = s.len * opt.a;
+                return true;
             }
-            c.n = kept.len() as i32;
-            for (dst, src) in c
-                .seeds
-                .as_mut_slice(c_n_usize)
-                .iter_mut()
-                .zip(kept.iter().copied())
-            {
-                *dst = src;
-            }
+            s.score >= min_hsp_score
         });
+        c.n = c.seeds.len() as i32;
     }
 }
 
@@ -1788,31 +1834,38 @@ pub fn mem_chain_flt(opt: &mem_opt_t, n_chn_: i32, a_: &mut Vec<mem_chain_t>, _t
 
             // pairwise chain comparisons
             chains.clear();
-            chains.push(0_usize);
+            chains.push(ChainSpan::new(&group[0], 0));
             group[0].kept = 3;
             for i in 1..group.len() {
                 let mut large_ovlp = false;
                 let mut admitted = true;
-                for &j in chains.iter() {
-                    let b_max = chn_beg(&group[j]).max(chn_beg(&group[i]));
-                    let e_min = chn_end(&group[j]).min(chn_end(&group[i]));
+                let ci = ChainSpan::new(&group[i], i);
+                let li = ci.end - ci.beg;
+                for cj in chains.iter_mut() {
+                    let b_max = cj.beg.max(ci.beg);
+                    let e_min = cj.end.min(ci.end);
                     // have overlap; don't consider ovlp where the kept chain is ALT while the
                     // current chain is primary
-                    if e_min > b_max && (group[j].is_alt == 0 || group[i].is_alt != 0) {
-                        let li = chn_end(&group[i]) - chn_beg(&group[i]);
-                        let lj = chn_end(&group[j]) - chn_beg(&group[j]);
-                        let min_l = li.min(lj);
+                    if e_min > b_max && (!cj.is_alt || ci.is_alt) {
+                        let min_l = li.min(cj.end - cj.beg);
                         if ((e_min - b_max) as f32) >= (min_l as f32) * opt.mask_level
                             && min_l < opt.max_chain_gap
                         {
                             // significant overlap
                             large_ovlp = true;
-                            if group[j].first < 0 {
+                            let first = group[cj.idx].first;
+                            if first < 0 {
                                 // keep the first shadowed hit s.t. mapq can be more accurate
-                                group[j].first = i as i32;
+                                group[cj.idx].first = i as i32;
+                            } else if cj.first_pri < 0
+                                && !cj.is_alt
+                                && !ci.is_alt
+                                && group[first as usize].is_alt != 0
+                            {
+                                cj.first_pri = i as i32;
                             }
-                            if (group[i].w as f32) < (group[j].w as f32) * opt.drop_ratio
-                                && (group[j].w - group[i].w) as i32 >= (opt.min_seed_len << 1)
+                            if (ci.w as f32) < (cj.w as f32) * opt.drop_ratio
+                                && (cj.w - ci.w) as i32 >= (opt.min_seed_len << 1)
                             {
                                 admitted = false;
                                 break;
@@ -1821,15 +1874,18 @@ pub fn mem_chain_flt(opt: &mem_opt_t, n_chn_: i32, a_: &mut Vec<mem_chain_t>, _t
                     }
                 }
                 if admitted {
-                    chains.push(i);
+                    chains.push(ci);
                     group[i].kept = if large_ovlp { 2 } else { 3 };
                 }
             }
 
-            for &idx in chains.iter() {
-                let first = group[idx].first;
+            for c in chains.iter() {
+                let first = group[c.idx].first;
                 if first >= 0 {
                     group[first as usize].kept = 1;
+                }
+                if c.first_pri >= 0 && group[c.first_pri as usize].kept == 0 {
+                    group[c.first_pri as usize].kept = 1;
                 }
             }
 
@@ -1891,12 +1947,11 @@ pub fn mem_collect_smem(
     query_pos_ar: &mut Vec<i16>,
     enc_qdb: &mut Vec<u8>,
     rid: &mut Vec<i32>,
-    mmc: &mut mem_cache,
     tot_smem: &mut i64,
-    tid: i32,
 ) {
     let nseq_usize = nseq as usize;
-    let split_len = (opt.min_seed_len as f32 * opt.split_factor + 0.499) as i32;
+    // The sum has double precision upstream, the product has not.
+    let split_len = (f64::from(opt.min_seed_len as f32 * opt.split_factor) + 0.499) as i32;
     let mut num_smem1 = 0_i64;
     let mut num_smem2 = 0_i64;
     let mut num_smem3 = 0_i64;
@@ -1942,7 +1997,6 @@ pub fn mem_collect_smem(
     );
 
     let mut pos = 0_usize;
-    let mut mem_lim = 0_i64;
     for i in 0..(num_smem1 as usize) {
         let p = match_array[i];
         let start = p.m as i32;
@@ -1965,18 +2019,6 @@ pub fn mem_collect_smem(
         assert!(i32::from(query_pos_ar[pos]) < seq_[r].l_seq);
         min_intv_ar[pos] = (p.s + 1) as i32;
         pos += 1;
-        mem_lim += i64::from(end - start);
-    }
-
-    let tid_usize = tid as usize;
-    if mmc.wsize_mem.len() <= tid_usize {
-        mmc.wsize_mem.resize(tid_usize + 1, 0);
-    }
-    if mmc.wsize_mem[tid_usize] < mem_lim + num_smem1 {
-        let want = (mem_lim + num_smem1).max(0) as usize;
-        let extra = want.saturating_sub(match_array.capacity());
-        match_array.reserve(extra);
-        mmc.wsize_mem[tid_usize] = match_array.capacity() as i64;
     }
 
     let original_len = match_array.len();
@@ -1994,18 +2036,11 @@ pub fn mem_collect_smem(
         opt.min_seed_len,
         match_array,
         &mut num_smem2,
+        &mut Vec::new(),
     );
     num_smem2 = match_array.len().saturating_sub(original_len) as i64;
 
     if opt.max_mem_intv > 0 {
-        let want =
-            num_smem2 + (enc_qdb.len() as f64 / f64::from(opt.min_seed_len + 1)) as i64 + num_smem1;
-        if mmc.wsize_mem[tid_usize] < want {
-            let want = want.max(0) as usize;
-            let extra = want.saturating_sub(match_array.capacity());
-            match_array.reserve(extra);
-            mmc.wsize_mem[tid_usize] = match_array.capacity() as i64;
-        }
         for value in min_intv_ar.iter_mut().take(nseq_usize) {
             *value = opt.max_mem_intv as i32;
         }
@@ -2051,8 +2086,6 @@ pub fn mem_chain_seeds(
     nseq: i32,
     tid: i32,
     chain_ar: &mut [mem_chain_v],
-    _seedBuf: *mut mem_seed_t,
-    _seedBufSize: i64,
     matchArray: &[SMEM],
     num_smem: i64,
 ) {
@@ -2280,7 +2313,7 @@ pub fn mem_chain_seeds(
             self.insert_nonfull(next_idx, key);
         }
 
-        fn traverse_into(&mut self, mut out: Vec<mem_chain_t>) -> Vec<mem_chain_t> {
+        fn traverse_into(&mut self) -> Vec<mem_chain_t> {
             fn visit(tree: &mut ChainTree, node_idx: usize, out: &mut Vec<mem_chain_t>) {
                 let is_internal = tree.nodes[node_idx].is_internal;
                 let key_count = tree.nodes[node_idx].key_len;
@@ -2296,35 +2329,30 @@ pub fn mem_chain_seeds(
                 }
             }
 
-            out.clear();
-            let extra = self.len().saturating_sub(out.capacity());
-            out.reserve(extra);
+            // one of these per read is kept, so do not waste space
+            let mut out = Vec::with_capacity(self.len());
             let root = self.root;
             visit(self, root, &mut out);
             out
         }
     }
 
-    let mut pos = 0_i64;
+    let mut pos;
     let mut smem_ptr = 0_usize;
     let l_pac = bns.l_pac;
-    let mut smem_buf_size = 6000_i64;
     let mut sa_coord = Vec::new();
-    let initial_sa_cap = (opt.max_occ as usize) * (smem_buf_size as usize);
-    if sa_coord.capacity() < initial_sa_cap {
-        sa_coord.reserve(initial_sa_cap - sa_coord.capacity());
-    }
     let mut chains = ChainTree::new();
 
     for chain in chain_ar.iter_mut().take(nseq as usize) {
-        clear_chain_a_pooled(&mut chain.a, KEEP_CHAIN_CAP);
+        chain.a = Vec::new();
         chain.n = 0;
         chain.m = 0;
         chain.cc = 0;
     }
 
     for l in 0..nseq as usize {
-        if pos >= num_smem - 1 {
+        // Upstream stops one SMEM early, which matters if there is only one.
+        if smem_ptr as i64 >= num_smem {
             break;
         }
         if smem_ptr >= matchArray.len() || (matchArray[smem_ptr].rid as usize) > l {
@@ -2336,7 +2364,6 @@ pub fn mem_chain_seeds(
         assert_eq!(matchArray[smem_ptr].rid as usize, l);
 
         let chain = &mut chain_ar[l];
-        let chain_out = std::mem::take(&mut chain.a);
         let mut b = 0_i32;
         let mut e = 0_i32;
         let mut l_rep = 0_i32;
@@ -2363,9 +2390,6 @@ pub fn mem_chain_seeds(
         l_rep += e - b;
 
         let smem_count = pos - smem_ptr as i64 + 1;
-        if smem_count >= smem_buf_size {
-            smem_buf_size *= 2;
-        }
         sa_coord.clear();
         let mut cnt_ = 0_i64;
         let mut id = 0_i64;
@@ -2425,9 +2449,6 @@ pub fn mem_chain_seeds(
                     if to_add {
                         // add the seed as a new chain
                         tmp.n = 1;
-                        // Store chain seeds in owned memory. The translated arena-backed
-                        // seed storage wrote through raw pointers into Vec spare capacity and
-                        // produced stale/corrupt chains on large batches.
                         tmp.m = SEEDS_PER_CHAIN as i32 + 1;
                         tmp.seeds = ChainSeeds::from_owned(vec![s]);
                         tmp.rid = rid;
@@ -2442,7 +2463,7 @@ pub fn mem_chain_seeds(
         }
 
         smem_ptr = (pos + 1) as usize;
-        let mut chains = chains.traverse_into(chain_out);
+        let mut chains = chains.traverse_into();
         for c in &mut chains {
             c.frac_rep = l_rep as f32 / seq_[l].l_seq as f32;
         }
@@ -2456,9 +2477,7 @@ pub fn mem_chain_seeds(
 ///
 /// Runs `mem_collect_smem` for FM-index SMEM gathering, `mem_chain_seeds` for SA-to-reference
 /// chain assembly, `mem_chain_flt` for per-read chain filtering, then `mem_flt_chained_seeds`
-/// to score-filter per-chain seeds. Reallocates the per-thread working buffers
-/// (`matchArray`/`min_intv_ar`/`query_pos_ar`/`enc_qdb`/`rid`) when the cumulative read length
-/// exceeds the cached `wsize_mem` bound.
+/// to score-filter per-chain seeds.
 #[doc = "Original function: mem_kernel1_core:976"]
 pub fn mem_kernel1_core(
     fmi: &FMI_search,
@@ -2466,69 +2485,10 @@ pub fn mem_kernel1_core(
     seq_: &[bseq1_t],
     nseq: i32,
     chain_ar: &mut [mem_chain_v],
-    seedBuf: *mut mem_seed_t,
-    seedBufSize: i64,
     mmc: &mut mem_cache,
     tid: i32,
 ) -> i32 {
-    let tid_usize = tid as usize;
-    if mmc.matchArray.len() <= tid_usize {
-        mmc.matchArray.resize_with(tid_usize + 1, Vec::new);
-    }
-    if mmc.min_intv_ar.len() <= tid_usize {
-        mmc.min_intv_ar.resize_with(tid_usize + 1, Vec::new);
-    }
-    if mmc.rid.len() <= tid_usize {
-        mmc.rid.resize_with(tid_usize + 1, Vec::new);
-    }
-    if mmc.query_pos_ar.len() <= tid_usize {
-        mmc.query_pos_ar.resize_with(tid_usize + 1, Vec::new);
-    }
-    if mmc.enc_qdb.len() <= tid_usize {
-        mmc.enc_qdb.resize_with(tid_usize + 1, Vec::new);
-    }
-    if mmc.wsize_mem.len() <= tid_usize {
-        mmc.wsize_mem.resize(tid_usize + 1, 0);
-    }
-    if mmc.wsize_mem_s.len() <= tid_usize {
-        mmc.wsize_mem_s.resize(tid_usize + 1, 0);
-    }
-    if mmc.wsize_mem_r.len() <= tid_usize {
-        mmc.wsize_mem_r.resize(tid_usize + 1, 0);
-    }
-
-    let mut tot_len = 0_i64;
-    for seq in seq_.iter().take(nseq as usize) {
-        tot_len += i64::from(seq.l_seq);
-    }
-
-    if tot_len >= mmc.wsize_mem[tid_usize] {
-        mmc.wsize_mem[tid_usize] = tot_len;
-        mmc.wsize_mem_s[tid_usize] = tot_len;
-        mmc.wsize_mem_r[tid_usize] = tot_len;
-        let cap = tot_len as usize;
-        let extra = cap.saturating_sub(mmc.matchArray[tid_usize].capacity());
-        mmc.matchArray[tid_usize].reserve(extra);
-        let min_intv_extra = cap.saturating_sub(mmc.min_intv_ar[tid_usize].capacity());
-        let query_pos_extra = cap.saturating_sub(mmc.query_pos_ar[tid_usize].capacity());
-        let enc_qdb_extra = cap.saturating_sub(mmc.enc_qdb[tid_usize].capacity());
-        let rid_extra = cap.saturating_sub(mmc.rid[tid_usize].capacity());
-        mmc.min_intv_ar[tid_usize].reserve(min_intv_extra);
-        mmc.query_pos_ar[tid_usize].reserve(query_pos_extra);
-        mmc.enc_qdb[tid_usize].reserve(enc_qdb_extra);
-        mmc.rid[tid_usize].reserve(rid_extra);
-    }
-
     let mut num_smem = 0_i64;
-    let mut matchArray = std::mem::take(&mut mmc.matchArray[tid_usize]);
-    let mut min_intv_ar = std::mem::take(&mut mmc.min_intv_ar[tid_usize]);
-    let mut query_pos_ar = std::mem::take(&mut mmc.query_pos_ar[tid_usize]);
-    let mut enc_qdb = std::mem::take(&mut mmc.enc_qdb[tid_usize]);
-    let mut rid = std::mem::take(&mut mmc.rid[tid_usize]);
-    min_intv_ar.clear();
-    query_pos_ar.clear();
-    enc_qdb.clear();
-    rid.clear();
 
     // Kernel 1: FM+SMEMs
     mem_collect_smem(
@@ -2536,14 +2496,12 @@ pub fn mem_kernel1_core(
         opt,
         seq_,
         nseq,
-        &mut matchArray,
-        &mut min_intv_ar,
-        &mut query_pos_ar,
-        &mut enc_qdb,
-        &mut rid,
-        mmc,
+        &mut mmc.matchArray,
+        &mut mmc.min_intv_ar,
+        &mut mmc.query_pos_ar,
+        &mut mmc.enc_qdb,
+        &mut mmc.rid,
         &mut num_smem,
-        tid,
     );
     // Kernel 1.1: SA2REF
     mem_chain_seeds(
@@ -2554,9 +2512,7 @@ pub fn mem_kernel1_core(
         nseq,
         tid,
         chain_ar,
-        seedBuf,
-        seedBufSize,
-        &matchArray,
+        &mmc.matchArray,
         num_smem,
     );
     // Post-processing of collected smems/chains
@@ -2570,19 +2526,6 @@ pub fn mem_kernel1_core(
     for chn in chain_ar.iter_mut().take(nseq as usize) {
         mem_flt_chained_seeds(opt, bns, pac, seq_, chn.n as i32, &mut chn.a);
     }
-    drop(matchArray);
-    drop(min_intv_ar);
-    drop(query_pos_ar);
-    drop(enc_qdb);
-    drop(rid);
-    mmc.matchArray[tid_usize] = Vec::new();
-    mmc.min_intv_ar[tid_usize] = Vec::new();
-    mmc.query_pos_ar[tid_usize] = Vec::new();
-    mmc.enc_qdb[tid_usize] = Vec::new();
-    mmc.rid[tid_usize] = Vec::new();
-    mmc.wsize_mem[tid_usize] = 0;
-    mmc.wsize_mem_s[tid_usize] = 0;
-    mmc.wsize_mem_r[tid_usize] = 0;
     1
 }
 
@@ -2604,7 +2547,7 @@ pub fn mem_kernel2_core(
     tid: i32,
 ) -> i32 {
     for reg in regs.iter_mut().take(nseq as usize) {
-        clear_vec_with_cap(&mut reg.a, KEEP_REG_CAP);
+        reg.a = Vec::new();
         reg.n = 0;
         reg.m = 0;
     }
@@ -2612,9 +2555,35 @@ pub fn mem_kernel2_core(
     let bns = fmi.base.idx.bns.as_ref().expect("loaded bns");
     let pac = &fmi.base.idx.pac;
     // Kernel 2: B-SWA (banded Smith-Waterman extension across all reads/chains)
-    mem_chain2aln_across_reads_v2(
-        opt, bns, pac, seq_, nseq, chain_ar, regs, mmc, ref_string, tid,
-    );
+    let mut beg = 0;
+    while beg < nseq as usize {
+        let mut end = beg;
+        let mut bytes = 0_u64;
+        while end < nseq as usize {
+            let seeds: usize = chain_ar[end].a.iter().map(|c| c.n as usize).sum();
+            // the read, and the reference around it with room for gaps
+            let l_query = seq_[end].l_seq;
+            let seed_bytes = 2 * l_query as usize + 2 * cal_max_gap(opt, l_query) as usize;
+            bytes += seeds as u64 * seed_bytes as u64;
+            if end > beg && bytes > MAX_EXTENSION_BYTES {
+                break;
+            }
+            end += 1;
+        }
+        mem_chain2aln_across_reads_v2(
+            opt,
+            bns,
+            pac,
+            &seq_[beg..end],
+            (end - beg) as i32,
+            &mut chain_ar[beg..end],
+            &mut regs[beg..end],
+            mmc,
+            ref_string,
+            tid,
+        );
+        beg = end;
+    }
     for (l, reg) in regs.iter().take(nseq as usize).enumerate() {
         if debug_trace_read(seq_[l].name.as_deref()) {
             eprintln!(
@@ -2641,7 +2610,7 @@ pub fn mem_kernel2_core(
     }
 
     for chain in chain_ar.iter_mut().take(nseq as usize) {
-        clear_chain_a_pooled(&mut chain.a, KEEP_CHAIN_CAP);
+        chain.a = Vec::new();
         chain.n = 0;
         chain.m = 0;
     }
@@ -2677,6 +2646,8 @@ pub fn mem_kernel2_core(
             reg.n as i32,
             &mut reg.a,
         ) as usize;
+        reg.a.truncate(reg.n);
+        reg.a.shrink_to_fit();
         reg.m = reg.a.len();
         if debug_trace_read(seq_[l].name.as_deref()) {
             eprintln!(
@@ -2715,21 +2686,17 @@ pub fn mem_kernel2_core(
 
 /// Worker entry point for the alignment kernel; dispatches a chunk of reads to `mem_kernel2_core`.
 #[doc = "Original function: worker_aln:1175"]
-pub fn worker_aln(data: &mut worker_t, seq_id: i32, batch_size: i32, tid: i32) {
-    let opt = data.opt.as_deref().expect("worker opt");
-    let fmi = data.fmi.as_ref().expect("worker fmi");
-    let seq_start = seq_id as usize;
-    let batch = batch_size as usize;
+pub(crate) fn worker_aln(w: &worker_shared, chunk: &mut worker_chunk, mmc: &mut mem_cache) {
     mem_kernel2_core(
-        fmi,
-        opt,
-        &data.seqs[seq_start..seq_start + batch],
-        &mut data.regs[seq_start..seq_start + batch],
-        batch_size,
-        &mut data.chain_ar[seq_start..seq_start + batch],
-        &mut data.mmc,
-        &data.ref_string,
-        tid,
+        w.fmi,
+        w.opt,
+        chunk.seqs,
+        chunk.regs,
+        chunk.seqs.len() as i32,
+        chunk.chain_ar,
+        mmc,
+        w.ref_string,
+        0,
     );
 }
 
@@ -2737,48 +2704,26 @@ pub fn worker_aln(data: &mut worker_t, seq_id: i32, batch_size: i32, tid: i32) {
 ///
 /// Converts each read's sequence in place to nt4, then dispatches a chunk to `mem_kernel1_core`.
 #[doc = "Original function: worker_bwt:1193"]
-pub fn worker_bwt(data: &mut worker_t, seq_id: i32, batch_size: i32, tid: i32) {
-    let opt = data.opt.as_deref().expect("worker opt");
-    let fmi = data.fmi.as_ref().expect("worker fmi");
-    let seq_start = seq_id as usize;
-    let batch = batch_size as usize;
+pub(crate) fn worker_bwt(w: &worker_shared, chunk: &mut worker_chunk, mmc: &mut mem_cache) {
     // Original C++ mutates bseq1_t::seq in place from ASCII bases to nt4 before SMEM collection.
-    for seq in data.seqs[seq_start..seq_start + batch].iter_mut() {
-        if let Some(text) = seq.seq.as_mut() {
-            let bytes = unsafe {
-                // nt4 bytes 0..=4 are valid one-byte UTF-8 control/scalar values, preserving
-                // String's UTF-8 invariant while matching the upstream in-place conversion.
-                text.as_bytes_mut()
-            };
-            for base in bytes.iter_mut().take(seq.l_seq.max(0) as usize) {
+    for seq in chunk.seqs.iter_mut() {
+        if let Some(text) = seq.seq.take() {
+            let mut bytes = text.into_boxed_bytes();
+            for base in &mut *bytes {
                 *base = query_byte_to_nt4(*base);
             }
+            // SAFETY: the values 0..=4 are ASCII.
+            seq.seq = Some(unsafe { std::str::from_boxed_utf8_unchecked(bytes) });
         }
     }
-    let seed_buf_size = if batch_size < BATCH_SIZE as i32 {
-        (data.nreads - seq_id).max(0) as i64 * AVG_SEEDS_PER_READ as i64
-    } else {
-        data.seedBufSize
-    };
-    let seed_buf = if data.seedBuf.capacity() == 0 {
-        std::ptr::null_mut()
-    } else {
-        unsafe {
-            data.seedBuf
-                .as_mut_ptr()
-                .add(seq_start.saturating_mul(AVG_SEEDS_PER_READ))
-        }
-    };
     mem_kernel1_core(
-        fmi,
-        opt,
-        &data.seqs[seq_start..seq_start + batch],
-        batch_size,
-        &mut data.chain_ar[seq_start..seq_start + batch],
-        seed_buf,
-        seed_buf_size,
-        &mut data.mmc,
-        tid,
+        w.fmi,
+        w.opt,
+        chunk.seqs,
+        chunk.seqs.len() as i32,
+        chunk.chain_ar,
+        mmc,
+        0,
     );
 }
 
@@ -2786,11 +2731,10 @@ pub fn worker_bwt(data: &mut worker_t, seq_id: i32, batch_size: i32, tid: i32) {
 /// the front of `seqPairArrayLeft128[tid]`, 16-bit pairs to the back. Returns the count of
 /// 8-bit pairs (i.e. the boundary index).
 #[doc = "Original function: sort_classify:1216"]
-pub fn sort_classify(mmc: &mut mem_cache, pcnt: i64, tid: i32) -> i64 {
-    let tid_usize = tid as usize;
+pub fn sort_classify(mmc: &mut mem_cache, pcnt: i64) -> i64 {
     let count = pcnt as usize;
-    let seqPairArray = &mut mmc.seqPairArrayLeft128[tid_usize];
-    let seqPairArrayAux = &mut mmc.seqPairArrayRight128[tid_usize];
+    let seqPairArray = &mut mmc.seqPairArrayLeft128;
+    let seqPairArrayAux = &mut mmc.seqPairArrayRight128;
 
     let mut pos8 = 0_usize;
     let mut pos16 = 0_usize;
@@ -2826,105 +2770,102 @@ pub fn sort_classify(mmc: &mut mem_cache, pcnt: i64, tid: i32) -> i64 {
 /// runs `mem_mark_primary_se` (plus optional `mem_reorder_primary5` under `-5`) then
 /// `mem_reg2sam` per read.
 #[doc = "Original function: worker_sam:1245"]
-pub fn worker_sam(data: &mut worker_t, seqid: i32, batch_size: i32, tid: i32) {
-    if data.opt.as_ref().expect("worker opt missing").flag & MEM_F_PE != 0 {
-        let start = seqid as usize;
-        let end = start + batch_size as usize;
+pub(crate) fn worker_sam(w: &worker_shared, chunk: &mut worker_chunk, mmc: &mut mem_cache) {
+    let opt = w.opt;
+    let bns = w.fmi.base.idx.bns.as_ref().expect("fmi bns missing");
+    let pac = &w.fmi.base.idx.pac;
+    let batch_size = chunk.seqs.len();
+    if opt.flag & MEM_F_PE != 0 {
         assert_eq!(
-            (end - start) & 1,
+            batch_size & 1,
             0,
             "paired-end worker_sam requires an even batch size"
         );
-        let tid_usize = tid as usize;
-        let opt = data.opt.as_ref().expect("worker opt missing");
-        let fmi = data.fmi.as_ref().expect("worker fmi missing");
-        let bns = fmi.base.idx.bns.as_ref().expect("fmi bns missing");
-        let pac = &fmi.base.idx.pac;
+
+        // Batches only pay off with AVX-512. Upstream decides this at compile time.
+        if !crate::bwa_mem2::kswv::use_avx512() {
+            for (i, (reads, regs)) in chunk
+                .seqs
+                .chunks_exact_mut(2)
+                .zip(chunk.regs.chunks_exact_mut(2))
+                .enumerate()
+            {
+                let pair_id = (w.n_processed >> 1) + ((chunk.seqid >> 1) + i) as i64;
+                let reads: &mut [bseq1_t; 2] = reads.try_into().expect("paired seq slice");
+                let regs: &mut [mem_alnreg_v; 2] = regs.try_into().expect("paired reg slice");
+                mem_sam_pe(opt, bns, pac, w.pes, pair_id as u64, reads, regs);
+                for (read, regs) in reads.iter_mut().zip(regs) {
+                    *regs = mem_alnreg_v::default();
+                    release_sam_input(read);
+                }
+            }
+            return;
+        }
 
         let mut pcnt = 0_i32;
         let mut maxRefLen = 0_i32;
         let mut maxQerLen = 0_i32;
         let mut gcnt = 0_i32;
-        let mut pos = start >> 1;
+        let mut pos = chunk.seqid >> 1;
         let timing = debug_timings();
         let t0 = std::time::Instant::now();
-        data.mmc.seqPairArrayAux[tid_usize].clear();
-        data.mmc.seqPairArrayLeft128[tid_usize].clear();
-        data.mmc.seqPairArrayRight128[tid_usize].clear();
-        data.mmc.seqBufLeftRef[tid_usize].clear();
-        data.mmc.seqBufLeftQer[tid_usize].clear();
-        data.mmc.seqBufRightRef[tid_usize].clear();
-        data.mmc.seqBufRightQer[tid_usize].clear();
-        for i in (start..end).step_by(2) {
-            let pair_id = ((data.n_processed >> 1) + pos as i64) as u64;
+        mmc.seqPairArrayAux.clear();
+        mmc.seqPairArrayLeft128.clear();
+        mmc.seqPairArrayRight128.clear();
+        mmc.seqBufLeftRef.clear();
+        mmc.seqBufLeftQer.clear();
+        mmc.seqBufRightRef.clear();
+        mmc.seqBufRightQer.clear();
+        for i in (0..batch_size).step_by(2) {
+            let pair_id = ((w.n_processed >> 1) + pos as i64) as u64;
             pos += 1;
-            let seq_pair: &mut [bseq1_t; 2] = (&mut data.seqs[i..i + 2])
+            let seq_pair: &mut [bseq1_t; 2] = (&mut chunk.seqs[i..i + 2])
                 .try_into()
                 .expect("paired seq slice");
-            let reg_pair: &mut [mem_alnreg_v; 2] = (&mut data.regs[i..i + 2])
+            let reg_pair: &mut [mem_alnreg_v; 2] = (&mut chunk.regs[i..i + 2])
                 .try_into()
                 .expect("paired reg slice");
             mem_sam_pe_batch_pre(
                 opt,
                 bns,
                 pac,
-                &data.pes,
+                w.pes,
                 pair_id,
                 seq_pair,
                 reg_pair,
-                &mut data.mmc,
+                mmc,
                 &mut pcnt,
                 &mut gcnt,
                 &mut maxRefLen,
                 &mut maxQerLen,
-                tid_usize,
             );
         }
         let t1 = std::time::Instant::now();
 
-        let pcnt8 = sort_classify(&mut data.mmc, i64::from(pcnt), tid) as i32;
+        let pcnt8 = sort_classify(mmc, i64::from(pcnt)) as i32;
         let aln_len = (pcnt + 256) as usize;
-        let mut aln = std::mem::take(&mut data.mmc.aln[tid_usize]);
+        let mut aln = std::mem::take(&mut mmc.aln);
         aln.clear();
         aln.resize(aln_len, kswr_t::default());
-        mem_sam_pe_batch(
-            opt,
-            &mut data.mmc,
-            pcnt,
-            pcnt8,
-            &mut aln,
-            maxRefLen,
-            maxQerLen,
-            tid_usize,
-        );
+        mem_sam_pe_batch(opt, mmc, pcnt, pcnt8, &mut aln, maxRefLen, maxQerLen);
         let t2 = std::time::Instant::now();
 
         gcnt = 0;
-        pos = start >> 1;
-        for i in (start..end).step_by(2) {
-            let pair_id = ((data.n_processed >> 1) + pos as i64) as u64;
+        pos = chunk.seqid >> 1;
+        for i in (0..batch_size).step_by(2) {
+            let pair_id = ((w.n_processed >> 1) + pos as i64) as u64;
             pos += 1;
-            let seq_pair: &mut [bseq1_t; 2] = (&mut data.seqs[i..i + 2])
+            let seq_pair: &mut [bseq1_t; 2] = (&mut chunk.seqs[i..i + 2])
                 .try_into()
                 .expect("paired seq slice");
-            let reg_pair: &mut [mem_alnreg_v; 2] = (&mut data.regs[i..i + 2])
+            let reg_pair: &mut [mem_alnreg_v; 2] = (&mut chunk.regs[i..i + 2])
                 .try_into()
                 .expect("paired reg slice");
             mem_sam_pe_batch_post(
-                opt,
-                bns,
-                pac,
-                &data.pes,
-                pair_id,
-                seq_pair,
-                reg_pair,
-                &aln,
-                &mut data.mmc,
-                &mut gcnt,
-                tid_usize,
+                opt, bns, pac, w.pes, pair_id, seq_pair, reg_pair, &aln, mmc, &mut gcnt,
             );
             for regs in reg_pair.iter_mut() {
-                clear_vec_with_cap(&mut regs.a, KEEP_REG_CAP);
+                regs.a = Vec::new();
                 regs.n = 0;
                 regs.m = 0;
             }
@@ -2933,21 +2874,20 @@ pub fn worker_sam(data: &mut worker_t, seqid: i32, batch_size: i32, tid: i32) {
             }
         }
         aln.clear();
-        data.mmc.aln[tid_usize] = aln;
-        data.mmc.seqPairArrayAux[tid_usize].clear();
-        data.mmc.seqPairArrayLeft128[tid_usize].clear();
-        data.mmc.seqPairArrayRight128[tid_usize].clear();
-        data.mmc.seqBufLeftRef[tid_usize].clear();
-        data.mmc.seqBufLeftQer[tid_usize].clear();
-        data.mmc.seqBufRightRef[tid_usize].clear();
-        data.mmc.seqBufRightQer[tid_usize].clear();
+        mmc.aln = aln;
+        mmc.seqPairArrayAux.clear();
+        mmc.seqPairArrayLeft128.clear();
+        mmc.seqPairArrayRight128.clear();
+        mmc.seqBufLeftRef.clear();
+        mmc.seqBufLeftQer.clear();
+        mmc.seqBufRightRef.clear();
+        mmc.seqBufRightQer.clear();
         if timing {
             let t3 = std::time::Instant::now();
             eprintln!(
-                "[timing::worker_sam] seqid={} n={} tid={} pcnt={} pre={:.3}s batch_sw={:.3}s post={:.3}s total={:.3}s",
-                seqid,
+                "[timing::worker_sam] seqid={} n={} pcnt={} pre={:.3}s batch_sw={:.3}s post={:.3}s total={:.3}s",
+                chunk.seqid,
                 batch_size,
-                tid,
                 pcnt,
                 (t1 - t0).as_secs_f64(),
                 (t2 - t1).as_secs_f64(),
@@ -2956,34 +2896,30 @@ pub fn worker_sam(data: &mut worker_t, seqid: i32, batch_size: i32, tid: i32) {
             );
         }
     } else {
-        let opt = data.opt.as_ref().expect("worker opt missing");
-        let fmi = data.fmi.as_ref().expect("worker fmi missing");
-        let start = seqid as usize;
-        let end = start + batch_size as usize;
-        for i in start..end {
+        for i in 0..batch_size {
             mem_mark_primary_se(
                 opt,
-                data.regs[i].n as i32,
-                &mut data.regs[i].a,
-                data.n_processed + i as i64,
+                chunk.regs[i].n as i32,
+                &mut chunk.regs[i].a,
+                w.n_processed + (chunk.seqid + i) as i64,
             );
             // Feature from v0.7.17 of orig. bwa-mem
             if (opt.flag & MEM_F_PRIMARY5) != 0 {
-                mem_reorder_primary5(opt.T, &mut data.regs[i]);
+                mem_reorder_primary5(opt.T, &mut chunk.regs[i]);
             }
             mem_reg2sam(
                 opt,
-                fmi.base.idx.bns.as_ref().expect("fmi bns missing"),
-                &fmi.base.idx.pac,
-                &mut data.seqs[i],
-                &mut data.regs[i],
+                bns,
+                pac,
+                &mut chunk.seqs[i],
+                &mut chunk.regs[i],
                 0,
                 None,
             );
-            clear_vec_with_cap(&mut data.regs[i].a, KEEP_REG_CAP);
-            data.regs[i].n = 0;
-            data.regs[i].m = 0;
-            release_sam_input(&mut data.seqs[i]);
+            chunk.regs[i].a = Vec::new();
+            chunk.regs[i].n = 0;
+            chunk.regs[i].m = 0;
+            release_sam_input(&mut chunk.seqs[i]);
         }
     }
 }
@@ -2991,9 +2927,8 @@ pub fn worker_sam(data: &mut worker_t, seqid: i32, batch_size: i32, tid: i32) {
 /// Top-level batch driver: maps a chunk of `n` reads through the three kernels (BWT/SMEM,
 /// banded-SW extension, SAM emission) and infers PE insert-size statistics if applicable.
 ///
-/// In paired-end mode the BWT and aln passes are fused per-chunk (the C++ runs them as two
-/// separate `kt_for` passes); insert-size distribution is inferred from data via `mem_pestat`
-/// when `pes0` is None.
+/// In paired-end mode the insert-size distribution is inferred from data via `mem_pestat` when
+/// `pes0` is None.
 #[doc = "Original function: mem_process_seqs:1338"]
 pub fn mem_process_seqs(
     opt: &mut mem_opt_t,
@@ -3002,30 +2937,27 @@ pub fn mem_process_seqs(
     seqs: &mut Vec<bseq1_t>,
     pes0: Option<&[mem_pestat_t; 4]>,
     w: &mut worker_t,
-) {
+) -> Result<()> {
+    opt.validate()?;
+    let n_usize = n.max(0) as usize;
+    if opt.flag & MEM_F_PE != 0 {
+        let pairs = seqs[..n_usize].chunks_exact(2);
+        if !pairs.remainder().is_empty() {
+            return Err(Error::InvalidReads("a read has no mate".into()));
+        }
+        for pair in pairs {
+            if pair[0].name != pair[1].name {
+                return Err(Error::InvalidReads(format!(
+                    "paired reads have different names: \"{}\", \"{}\"",
+                    pair[0].name.as_deref().unwrap_or_default(),
+                    pair[1].name.as_deref().unwrap_or_default()
+                )));
+            }
+        }
+    }
     w.opt = Some(Box::new(opt.clone()));
     w.n_processed = n_processed;
-    w.nthreads = i16::try_from(opt.n_threads.max(1)).expect("nthreads");
-    ensure_mem_cache_thread_slots(&mut w.mmc, w.nthreads.max(1) as usize);
-    w.seqs = std::mem::take(seqs);
-    debug_rss("mem_process_after_take_seqs");
-    let n_usize = n.max(0) as usize;
-    if w.regs.len() < n_usize {
-        w.regs.resize(n_usize, mem_alnreg_v::default());
-    }
-    if w.chain_ar.len() < n_usize {
-        w.chain_ar.resize(n_usize, mem_chain_v::default());
-    }
-    let min_seed_cap = n_usize.saturating_mul(AVG_SEEDS_PER_READ);
-    if w.seedBuf.capacity() < min_seed_cap {
-        w.seedBuf
-            .reserve(min_seed_cap.saturating_sub(w.seedBuf.capacity()));
-    }
-    if w.seedBufSize <= 0 {
-        w.seedBufSize =
-            i64::try_from(BATCH_SIZE.saturating_mul(AVG_SEEDS_PER_READ)).expect("seedBufSize");
-    }
-    debug_rss("mem_process_after_worker_buffers");
+    w.nthreads = opt.n_threads as i16;
     w.nreads = n;
     let (index_prefix, expected_ref_len) = {
         let fmi = w.fmi.as_ref().expect("worker fmi missing");
@@ -3033,8 +2965,7 @@ pub fn mem_process_seqs(
         (fmi.file_name.clone(), l_pac.saturating_mul(2))
     };
     if w.ref_string.is_empty() {
-        w.ref_string = load_reference_genome(&index_prefix, expected_ref_len)
-            .unwrap_or_else(|err| panic!("{err}"));
+        w.ref_string = load_reference_genome(&index_prefix, expected_ref_len)?;
     }
     assert_eq!(
         w.ref_string.len(),
@@ -3042,17 +2973,18 @@ pub fn mem_process_seqs(
         "expanded reference must be loaded from the bwa-mem2 .0123 index before alignment"
     );
 
+    w.seqs = std::mem::take(seqs);
+    debug_rss("mem_process_after_take_seqs");
+    let start = w.messages.then(|| (cputime(), std::time::Instant::now()));
     let n_ = n;
     // kt_for(worker_bwt, ...) // SMEMs (+SAL)
     // kt_for(worker_aln, ...) // BSW
     if opt.flag & MEM_F_PE != 0 {
         let timing = debug_timings();
         let t0 = std::time::Instant::now();
-        run_worker_chunks_parallel(w, n_, worker_bwt);
-        trim_allocator_rss();
+        run_worker_chunks_parallel(w, n_, worker_bwt)?;
         let t1 = std::time::Instant::now();
-        run_worker_chunks_parallel(w, n_, worker_aln);
-        trim_allocator_rss();
+        run_worker_chunks_parallel(w, n_, worker_aln)?;
         let t2 = std::time::Instant::now();
         debug_rss("mem_process_after_bwt_aln");
         // PAIRED_END: infer insert sizes if not provided
@@ -3063,44 +2995,12 @@ pub fn mem_process_seqs(
             // otherwise, infer the insert size distribution from data
             let fmi = w.fmi.as_ref().expect("worker fmi missing");
             let bns = fmi.base.idx.bns.as_ref().expect("fmi bns missing");
-            mem_pestat(opt, bns.l_pac, n, &w.regs, &mut w.pes);
-            if BWA_VERBOSE.load(std::sync::atomic::Ordering::Relaxed) >= 4 {
-                eprintln!(
-                    "[dbg::mem_process_seqs] inferred_pes n={} t={} => \
-FF(low={},high={},failed={},avg={:.2},std={:.2}) \
-FR(low={},high={},failed={},avg={:.2},std={:.2}) \
-RF(low={},high={},failed={},avg={:.2},std={:.2}) \
-RR(low={},high={},failed={},avg={:.2},std={:.2})",
-                    n,
-                    opt.n_threads,
-                    w.pes[0].low,
-                    w.pes[0].high,
-                    w.pes[0].failed,
-                    w.pes[0].avg,
-                    w.pes[0].std,
-                    w.pes[1].low,
-                    w.pes[1].high,
-                    w.pes[1].failed,
-                    w.pes[1].avg,
-                    w.pes[1].std,
-                    w.pes[2].low,
-                    w.pes[2].high,
-                    w.pes[2].failed,
-                    w.pes[2].avg,
-                    w.pes[2].std,
-                    w.pes[3].low,
-                    w.pes[3].high,
-                    w.pes[3].failed,
-                    w.pes[3].avg,
-                    w.pes[3].std,
-                );
-            }
+            mem_pestat(opt, bns.l_pac, n, &w.regs, &mut w.pes, w.messages);
         }
         let t3 = std::time::Instant::now();
         debug_rss("mem_process_after_pestat");
         // kt_for(worker_sam, ...) // SAM
-        run_worker_chunks_parallel(w, n_, worker_sam);
-        trim_allocator_rss();
+        run_worker_chunks_parallel(w, n_, worker_sam)?;
         debug_rss("mem_process_after_sam");
         if timing {
             let t4 = std::time::Instant::now();
@@ -3118,14 +3018,11 @@ RR(low={},high={},failed={},avg={:.2},std={:.2})",
     } else {
         let timing = debug_timings();
         let t0 = std::time::Instant::now();
-        run_worker_chunks_parallel(w, n_, worker_bwt);
-        trim_allocator_rss();
+        run_worker_chunks_parallel(w, n_, worker_bwt)?;
         let t1 = std::time::Instant::now();
-        run_worker_chunks_parallel(w, n_, worker_aln);
-        trim_allocator_rss();
+        run_worker_chunks_parallel(w, n_, worker_aln)?;
         let t2 = std::time::Instant::now();
-        run_worker_chunks_parallel(w, n_, worker_sam);
-        trim_allocator_rss();
+        run_worker_chunks_parallel(w, n_, worker_sam)?;
         debug_rss("mem_process_after_sam");
         if timing {
             let t3 = std::time::Instant::now();
@@ -3140,8 +3037,16 @@ RR(low={},high={},failed={},avg={:.2},std={:.2})",
             );
         }
     }
+    if let Some((ctime, rtime)) = start {
+        eprintln!(
+            "\t[0000][ M::mem_process_seqs] Processed {n} reads in {:.3} CPU sec, {:.3} real sec",
+            cputime() - ctime,
+            rtime.elapsed().as_secs_f64()
+        );
+    }
     *seqs = std::mem::take(&mut w.seqs);
     debug_rss("mem_process_after_return_seqs");
+    Ok(())
 }
 
 /// Core loop of single-end primary marking (similar to the inner loop in `mem_chain_flt`).
@@ -3275,6 +3180,8 @@ pub fn mem_mark_primary_se(opt: &mem_opt_t, n: i32, a: &mut [mem_alnreg_t], id: 
                 let n_pri_us = n_pri as usize;
                 for p in a.iter_mut().take(n_pri_us) {
                     p.sub = 0;
+                    // Upstream keeps the count of the first round, and counts the hits again.
+                    p.sub_n = 0;
                     p.secondary = -1;
                 }
                 z.clear();
@@ -3496,10 +3403,7 @@ pub fn add_cigar_fields(
             let c = cigar_code(opt, c_op, is_alt, which);
             kputw((c_op >> 4) as i32, str_);
             // c is 0..=4 (CIGAR ops M/I/D/S/H). Const-size LUT for bounds-check elision.
-            kputc(
-                i32::from(unsafe { *MIDSH_LUT.get_unchecked((c as usize).min(4)) }),
-                str_,
-            );
+            kputc(i32::from(MIDSH_LUT[(c as usize).min(4)]), str_);
         }
     } else {
         // having a coordinate but unaligned (e.g. when copy_mate is true)
@@ -3514,6 +3418,10 @@ fn release_sam_input(read: &mut bseq1_t) {
         read.seq = None;
         read.qual = None;
     }
+}
+
+thread_local! {
+    static SAM_SCRATCH: std::cell::RefCell<kstring_t> = std::cell::RefCell::default();
 }
 
 /// Use the same selected alignments for either SAM or the in-memory API.
@@ -3531,8 +3439,10 @@ pub(crate) fn emit_alignments(
             }),
         );
     } else {
-        let mut sam = kstring_t::default();
-        ks_resize(&mut sam, 512);
+        // The records of a whole batch are kept until it is written, so they are copied into an
+        // allocation without spare capacity.
+        let mut sam = SAM_SCRATCH.take();
+        sam.l = 0;
         for which in 0..alignments.len() {
             mem_aln2sam(
                 opt,
@@ -3545,9 +3455,12 @@ pub(crate) fn emit_alignments(
                 mate,
             );
         }
-        sam.s.truncate(sam.l);
+        let text = Box::from(sam.as_bytes());
         // SAM fields consist of UTF-8 header text and ASCII alignments.
-        read.sam = Some(unsafe { String::from_utf8_unchecked(sam.s) });
+        read.sam = Some(unsafe { std::str::from_boxed_utf8_unchecked(text) });
+        if sam.m <= 1 << 20 {
+            SAM_SCRATCH.replace(sam);
+        }
     }
 }
 
@@ -3804,6 +3717,10 @@ pub fn mem_aln2sam(
         let seq_nt4_cow = nt4_cow(s);
         let seq_nt4: &[u8] = &seq_nt4_cow;
         ks_resize(str_, str_.l + (qe - qb) + 1);
+        if l_seq == 0 {
+            // Upstream leaves the column empty.
+            kputc(i32::from(b'*'), str_);
+        }
         // Fixed-size LUTs so the compiler elides bounds checks on the inner per-byte index.
         // nt4-encoded input is 0..=4 by construction (worker_bwt's seq_to_nt4); SAFETY contract
         // is the same as the upstream C++ which indexes `"ACGTN"` directly.
@@ -3816,7 +3733,7 @@ pub fn mem_aln2sam(
             let n = src.len();
             let out = &mut str_.s[dst..dst + n];
             for (o, &base) in out.iter_mut().zip(src.iter()) {
-                *o = unsafe { *FWD_LUT.get_unchecked(usize::from(base.min(4))) };
+                *o = FWD_LUT[usize::from(base.min(4))];
             }
             str_.l += n;
         } else {
@@ -3839,7 +3756,7 @@ pub fn mem_aln2sam(
             let n = src.len();
             let out = &mut str_.s[dst..dst + n];
             for (o, &base) in out.iter_mut().zip(src.iter().rev()) {
-                *o = unsafe { *REV_LUT.get_unchecked(usize::from(base.min(4))) };
+                *o = REV_LUT[usize::from(base.min(4))];
             }
             str_.l += n;
         }
@@ -3910,14 +3827,9 @@ pub fn mem_aln2sam(
         kputsn(b"\tXS:i:", 6, str_);
         kputw(p_ref.sub, str_);
     }
-    if crate::bwa_mem2::bwa::BWA_RG_ID_NONEMPTY.load(std::sync::atomic::Ordering::Relaxed) {
-        let rg_id = crate::bwa_mem2::bwa::BWA_RG_ID
-            .read()
-            .expect("bwa_rg_id lock");
-        if !rg_id.is_empty() {
-            kputsn(b"\tRG:Z:", 6, str_);
-            kputs(rg_id.as_str(), str_);
-        }
+    if !opt.rg_id.is_empty() {
+        kputsn(b"\tRG:Z:", 6, str_);
+        kputs(&opt.rg_id, str_);
     }
     // not multi-hit
     if (p_flag & 0x100) == 0 {
@@ -3945,10 +3857,7 @@ pub fn mem_aln2sam(
                 for &cigar in r.cigar.iter().take(r.n_cigar as usize) {
                     kputw((cigar >> 4) as i32, str_);
                     let op_idx = (cigar & 0xf) as usize;
-                    kputc(
-                        i32::from(unsafe { *SA_MIDSH_LUT.get_unchecked(op_idx.min(4)) }),
-                        str_,
-                    );
+                    kputc(i32::from(SA_MIDSH_LUT[op_idx.min(4)]), str_);
                 }
                 kputc(i32::from(b','), str_);
                 kputw(r.mapq as i32, str_);
@@ -4380,14 +4289,11 @@ pub fn sort_pairs_len(
 
     // First pass: validate sp.len1 fits and bump bucket counts. After this pass, sum of all
     // hist[..MAX_SEQ_LEN16+1] entries equals count, so the cumsum below produces positions in
-    // [0, count). That bounds the unchecked tempArray[pos] writes in the third pass.
-    let pair_ptr = pairArray.as_ptr();
-    let temp_ptr = tempArray.as_mut_ptr();
-    let hist_ptr = hist.as_mut_ptr();
+    // [0, count).
     for sp in pairArray.iter().take(count).copied() {
         let idx = sp.len1 as usize;
         assert!(idx <= MAX_SEQ_LEN16);
-        unsafe { *hist_ptr.add(idx) += 1 };
+        hist[idx] += 1;
     }
     let mut cumul_sum = 0_i32;
     for item in hist.iter_mut().take(MAX_SEQ_LEN16 + 1) {
@@ -4395,32 +4301,12 @@ pub fn sort_pairs_len(
         *item = cumul_sum;
         cumul_sum += cur;
     }
-    for k in 0..count {
-        let sp = unsafe { *pair_ptr.add(k) };
-        let idx = sp.len1 as usize;
-        let pos = unsafe { *hist_ptr.add(idx) } as usize;
-        unsafe {
-            *temp_ptr.add(pos) = sp;
-            *hist_ptr.add(idx) += 1;
-        }
+    for sp in &pairArray[..count] {
+        let pos = &mut hist[sp.len1 as usize];
+        tempArray[*pos as usize] = *sp;
+        *pos += 1;
     }
     pairArray[..count].copy_from_slice(&tempArray[..count]);
-}
-
-#[derive(Default)]
-struct Chain2alnScratch {
-    left_pairs: Vec<SeqPair>,
-    right_pairs: Vec<SeqPair>,
-    left_ref_buf: Vec<u8>,
-    right_ref_buf: Vec<u8>,
-    left_qer_buf: Vec<u8>,
-    right_qer_buf: Vec<u8>,
-    hist: Vec<i32>,
-    temp_pairs: Vec<SeqPair>,
-    lim: Vec<i32>,
-    sorted_seed_ranges: Vec<Vec<(usize, usize)>>,
-    sorted_seed_indices: Vec<u64>,
-    work_pairs: Vec<SeqPair>,
 }
 
 thread_local! {
@@ -4443,38 +4329,31 @@ pub fn mem_chain2aln_across_reads_v2(
     nseq: i32,
     chain_ar: &mut [mem_chain_v],
     av_v: &mut [mem_alnreg_v],
-    _mmc: &mut mem_cache,
+    mmc: &mut mem_cache,
     ref_string: &[u8],
     _tid: i32,
 ) {
     let l_pac = bns.l_pac;
-    let scratch = Chain2alnScratch::default();
-    let Chain2alnScratch {
-        mut left_pairs,
-        mut right_pairs,
-        mut left_ref_buf,
-        mut right_ref_buf,
-        mut left_qer_buf,
-        mut right_qer_buf,
-        mut hist,
-        mut temp_pairs,
-        mut lim,
-        mut sorted_seed_ranges,
-        mut sorted_seed_indices,
-        mut work_pairs,
-    } = scratch;
+    let left_pairs = &mut mmc.seqPairArrayLeft128;
+    let right_pairs = &mut mmc.seqPairArrayRight128;
+    let temp_pairs = &mut mmc.seqPairArrayAux;
+    let left_ref_buf = &mut mmc.seqBufLeftRef;
+    let right_ref_buf = &mut mmc.seqBufRightRef;
+    let left_qer_buf = &mut mmc.seqBufLeftQer;
+    let right_qer_buf = &mut mmc.seqBufRightQer;
+    let lim = &mut mmc.lim;
     left_pairs.clear();
     right_pairs.clear();
     left_ref_buf.clear();
     right_ref_buf.clear();
     left_qer_buf.clear();
     right_qer_buf.clear();
+    let mut hist = Vec::new();
+    let mut work_pairs = Vec::new();
+    let mut sorted_seed_ranges = Vec::new();
+    let mut sorted_seed_indices = Vec::new();
     let nseq_usize = nseq as usize;
     sorted_seed_ranges.resize_with(nseq_usize, Vec::new);
-    for per_read in sorted_seed_ranges.iter_mut().take(nseq_usize) {
-        per_read.clear();
-    }
-    sorted_seed_indices.clear();
 
     for l in 0..nseq_usize {
         // Cow::Borrowed in production (seq has been converted in place by worker_bwt).
@@ -4486,10 +4365,7 @@ pub fn mem_chain2aln_across_reads_v2(
         let av = &mut av_v[l];
         av.n = 0;
         av.m = chn.a.iter().map(|c| c.n as usize).sum();
-        // Reuse the previous Vec's capacity instead of dropping + reallocating per read.
-        av.a.clear();
-        av.a.resize(av.m, mem_alnreg_t::default());
-        sorted_seed_ranges[l].clear();
+        av.a = vec![mem_alnreg_t::default(); av.m];
 
         for (j, c) in chn.a.iter_mut().enumerate().take(chn.n) {
             if c.n == 0 {
@@ -4589,8 +4465,8 @@ pub fn mem_chain2aln_across_reads_v2(
                         h0: s.len * opt.a,
                         seqid: l as i32,
                         regid: aln_idx as i32,
-                        idq: left_qer_buf.len() as i32,
-                        idr: left_ref_buf.len() as i32,
+                        idq: left_qer_buf.len() as i64,
+                        idr: left_ref_buf.len() as i64,
                         len2: s.qbeg,
                         len1: (s.rbeg - fetch_beg) as i32,
                         ..Default::default()
@@ -4619,8 +4495,8 @@ pub fn mem_chain2aln_across_reads_v2(
                         regid: aln_idx as i32,
                         len2: l_query - qe,
                         len1: (fetch_end - fetch_beg) as i32 - re as i32,
-                        idq: right_qer_buf.len() as i32,
-                        idr: right_ref_buf.len() as i32,
+                        idq: right_qer_buf.len() as i64,
+                        idr: right_ref_buf.len() as i64,
                         ..Default::default()
                     };
                     let qe_us = qe as usize;
@@ -4654,7 +4530,6 @@ pub fn mem_chain2aln_across_reads_v2(
             }
         }
     }
-    hist.clear();
     hist.resize(MAX_SEQ_LEN8 + MAX_SEQ_LEN16 + 1, 0);
     let max_pairs = left_pairs.len().max(right_pairs.len()).max(1);
     temp_pairs.clear();
@@ -4693,7 +4568,7 @@ pub fn mem_chain2aln_across_reads_v2(
         let mut num16 = 0;
         let mut num1 = 0;
         sort_pairs_len_ext(
-            &mut left_pairs,
+            left_pairs,
             left_len as i32,
             &mut temp_pairs[..left_len],
             &mut hist,
@@ -4868,7 +4743,7 @@ pub fn mem_chain2aln_across_reads_v2(
             }
         }
     }
-    for sp in &mut right_pairs {
+    for sp in right_pairs.iter_mut() {
         let a = &av_v[sp.seqid as usize].a[sp.regid as usize];
         sp.h0 = a.score;
     }
@@ -4878,7 +4753,7 @@ pub fn mem_chain2aln_across_reads_v2(
         let mut num16 = 0;
         let mut num1 = 0;
         sort_pairs_len_ext(
-            &mut right_pairs,
+            right_pairs,
             right_len as i32,
             &mut temp_pairs[..right_len],
             &mut hist,
@@ -5122,10 +4997,8 @@ mod tests {
     use crate::bwa_mem2::bntseq::{bntann1_t, bntseq_t};
     use crate::bwa_mem2::bwa::bseq1_t;
     use crate::bwa_mem2::bwa::bseq_read_orig;
-    use crate::bwa_mem2::fastmap::{ktp_aux_t, memory_alloc};
     use crate::bwa_mem2::fmi_search::FMI_search;
     use crate::bwa_mem2::kseq::kseq_t;
-    use crate::bwa_mem2::r#macro::BATCH_SIZE;
     use std::fs;
     use std::io::Cursor;
     use std::path::Path;
@@ -5177,25 +5050,28 @@ mod tests {
         let mut ks2 = kseq_t::from_text(&r2_text);
         let mut n = 0_i32;
         let mut total_bases = 0_i64;
-        let mut seqs = bseq_read_orig(1 << 20, &mut n, &mut ks1, Some(&mut ks2), &mut total_bases);
+        let mut seqs = bseq_read_orig(
+            1 << 20,
+            &mut n,
+            &mut ks1,
+            Some(&mut ks2),
+            &mut total_bases,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         assert!(n > 0);
 
         let mut fmi = FMI_search::ctor(prefix);
-        fmi.load_index();
+        fmi.load_index().unwrap();
 
         let mut opt = (*mem_opt_init()).clone();
         opt.flag |= MEM_F_PE;
         opt.n_threads = n_threads;
 
-        let aux = ktp_aux_t {
-            opt: Some(Box::new(opt.clone())),
-            ..Default::default()
-        };
         let mut worker = worker_t {
             fmi: Some(fmi),
             ..Default::default()
         };
-        memory_alloc(&aux, &mut worker, n, n_threads);
         worker.opt = Some(Box::new(opt.clone()));
         worker.n_processed = 0;
         worker.nreads = n;
@@ -5208,9 +5084,9 @@ mod tests {
         worker.ref_string =
             load_reference_genome(prefix, l_pac.saturating_mul(2)).expect("read .0123");
 
-        run_worker_chunks_parallel(&mut worker, n, worker_bwt);
-        run_worker_chunks_parallel(&mut worker, n, worker_aln);
-        mem_pestat(&opt, l_pac, n, &worker.regs, &mut worker.pes);
+        run_worker_chunks_parallel(&mut worker, n, worker_bwt).unwrap();
+        run_worker_chunks_parallel(&mut worker, n, worker_aln).unwrap();
+        mem_pestat(&opt, l_pac, n, &worker.regs, &mut worker.pes, false);
         worker.pes
     }
 
@@ -5232,7 +5108,15 @@ mod tests {
         let mut total_bases = 0_i64;
         let found_pair = loop {
             let mut n = 0_i32;
-            let seqs = bseq_read_orig(1 << 20, &mut n, &mut ks1, Some(&mut ks2), &mut total_bases);
+            let seqs = bseq_read_orig(
+                1 << 20,
+                &mut n,
+                &mut ks1,
+                Some(&mut ks2),
+                &mut total_bases,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
             assert!(n > 0, "target {target} not found in fixture");
             if let Some(idx) = seqs.iter().position(|s| s.name.as_deref() == Some(target)) {
                 let pair_start = idx & !1;
@@ -5241,7 +5125,7 @@ mod tests {
         };
 
         let mut fmi = FMI_search::ctor(prefix);
-        fmi.load_index();
+        fmi.load_index().unwrap();
 
         let mut opt = (*mem_opt_init()).clone();
         opt.flag |= MEM_F_PE;
@@ -5289,15 +5173,10 @@ mod tests {
     #[ignore]
     fn real_fixture_106000_keeps_secondary_after_kernel2() {
         let (seqs, fmi, opt) = load_real_fixture_pair("SRR2584863.106000");
-        let aux = ktp_aux_t {
-            opt: Some(Box::new(opt.clone())),
-            ..Default::default()
-        };
         let mut worker = worker_t {
             fmi: Some(fmi),
             ..Default::default()
         };
-        memory_alloc(&aux, &mut worker, 2, 2);
         worker.opt = Some(Box::new(opt.clone()));
         worker.nreads = 2;
         worker.seqs = seqs;
@@ -5309,8 +5188,8 @@ mod tests {
         };
         worker.ref_string = load_reference_genome(&index_prefix, expected_len).expect("read .0123");
 
-        worker_bwt(&mut worker, 0, 2, 0);
-        worker_aln(&mut worker, 0, 2, 0);
+        run_worker_chunks_parallel(&mut worker, 2, worker_bwt).unwrap();
+        run_worker_chunks_parallel(&mut worker, 2, worker_aln).unwrap();
 
         let regs = &worker.regs[0].a[..worker.regs[0].n];
         assert!(
@@ -5335,15 +5214,10 @@ mod tests {
     #[ignore]
     fn real_fixture_207026_kernel2_scores_match_expected_shape() {
         let (seqs, fmi, opt) = load_real_fixture_pair("SRR2584863.207026");
-        let aux = ktp_aux_t {
-            opt: Some(Box::new(opt.clone())),
-            ..Default::default()
-        };
         let mut worker = worker_t {
             fmi: Some(fmi),
             ..Default::default()
         };
-        memory_alloc(&aux, &mut worker, 2, 2);
         worker.opt = Some(Box::new(opt.clone()));
         worker.nreads = 2;
         worker.seqs = seqs;
@@ -5355,8 +5229,8 @@ mod tests {
         };
         worker.ref_string = load_reference_genome(&index_prefix, expected_len).expect("read .0123");
 
-        worker_bwt(&mut worker, 0, 2, 0);
-        worker_aln(&mut worker, 0, 2, 0);
+        run_worker_chunks_parallel(&mut worker, 2, worker_bwt).unwrap();
+        run_worker_chunks_parallel(&mut worker, 2, worker_aln).unwrap();
 
         let regs = &worker.regs[0].a[..worker.regs[0].n];
         let scores: Vec<i32> = regs.iter().map(|r| r.score).collect();
@@ -5375,20 +5249,15 @@ mod tests {
     #[ignore]
     fn real_fixture_207026_patch_reg_for_126_vs_150() {
         let (seqs, fmi, opt) = load_real_fixture_pair("SRR2584863.207026");
-        let aux = ktp_aux_t {
-            opt: Some(Box::new(opt.clone())),
-            ..Default::default()
-        };
         let mut worker = worker_t {
             fmi: Some(fmi),
             ..Default::default()
         };
-        memory_alloc(&aux, &mut worker, 2, 2);
         worker.opt = Some(Box::new(opt.clone()));
         worker.nreads = 2;
         worker.seqs = seqs;
 
-        worker_bwt(&mut worker, 0, 2, 0);
+        run_worker_chunks_parallel(&mut worker, 2, worker_bwt).unwrap();
         let (bns, pac) = {
             let fmi_ref = worker.fmi.as_ref().expect("worker fmi");
             (
@@ -5437,19 +5306,14 @@ mod tests {
     #[ignore]
     fn real_fixture_207026_chain_shape_after_worker_bwt() {
         let (seqs, fmi, opt) = load_real_fixture_pair("SRR2584863.207026");
-        let aux = ktp_aux_t {
-            opt: Some(Box::new(opt.clone())),
-            ..Default::default()
-        };
         let mut worker = worker_t {
             fmi: Some(fmi),
             ..Default::default()
         };
-        memory_alloc(&aux, &mut worker, 2, 2);
         worker.opt = Some(Box::new(opt.clone()));
         worker.nreads = 2;
         worker.seqs = seqs;
-        worker_bwt(&mut worker, 0, 2, 0);
+        run_worker_chunks_parallel(&mut worker, 2, worker_bwt).unwrap();
 
         let chains = &worker.chain_ar[0].a[..worker.chain_ar[0].n];
         eprintln!(
@@ -5481,10 +5345,7 @@ mod tests {
         let mut query_pos_ar = Vec::new();
         let mut enc_qdb = Vec::new();
         let mut rid = Vec::new();
-        let mut mmc = mem_cache::default();
         let mut num_smem = 0_i64;
-        let mut seed_buf = vec![mem_seed_t::default(); 4096];
-        let seed_buf_len = seed_buf.len() as i64;
         let mut chain_ar = vec![mem_chain_v::default(); 2];
 
         mem_collect_smem(
@@ -5497,9 +5358,7 @@ mod tests {
             &mut query_pos_ar,
             &mut enc_qdb,
             &mut rid,
-            &mut mmc,
             &mut num_smem,
-            0,
         );
 
         mem_chain_seeds(
@@ -5510,8 +5369,6 @@ mod tests {
             2,
             0,
             &mut chain_ar,
-            seed_buf.as_mut_ptr(),
-            seed_buf_len,
             &match_array,
             num_smem,
         );
@@ -5861,6 +5718,38 @@ mod tests {
         assert_eq!(score, 4);
         assert_eq!(w, 0);
         assert_eq!(query, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn hits_far_apart_are_not_joined_by_an_overflowing_gap_cost() {
+        let mut opt = mem_opt_init();
+        (opt.e_del, opt.w) = (10_000, 200_000);
+        let bns = bntseq_t {
+            l_pac: 400_000,
+            ..Default::default()
+        };
+        let pac = vec![0_u8; 100_001];
+        let mut query = vec![0_u8; 3120];
+        let hit = |rb: i64, qb: i32| mem_alnreg_t {
+            rb,
+            re: rb + 60,
+            qb,
+            qe: qb + 60,
+            score: 60,
+            ..Default::default()
+        };
+        let (a, b) = (hit(0, 0), hit(300_000, 3060));
+        let mut w = -1;
+        let score = mem_patch_reg(
+            &opt,
+            Some(&bns),
+            Some(&pac),
+            Some(&mut query),
+            &a,
+            &b,
+            &mut w,
+        );
+        assert_eq!((score, w), (0, -1));
     }
 
     #[test]
@@ -6406,12 +6295,13 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
         assert_eq!(l_pac, 12);
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         let seqs = vec![
             bseq1_t {
@@ -6435,7 +6325,6 @@ mod tests {
         let mut query_pos_ar = Vec::new();
         let mut enc_qdb = Vec::new();
         let mut rid = Vec::new();
-        let mut mmc = mem_cache::default();
         let mut tot_smem = 0_i64;
 
         mem_collect_smem(
@@ -6448,9 +6337,7 @@ mod tests {
             &mut query_pos_ar,
             &mut enc_qdb,
             &mut rid,
-            &mut mmc,
             &mut tot_smem,
-            0,
         );
 
         assert!(tot_smem > 0);
@@ -6484,13 +6371,14 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
-        let bns = crate::bwa_mem2::bntseq::bns_restore(prefix.to_str().expect("utf8"));
+        )
+        .unwrap();
+        let bns = crate::bwa_mem2::bntseq::bns_restore(prefix.to_str().expect("utf8")).unwrap();
         let pac = fs::read(prefix.with_extension("pac")).expect("read pac");
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         let seqs = vec![
             bseq1_t {
@@ -6514,7 +6402,6 @@ mod tests {
         let mut query_pos_ar = Vec::new();
         let mut enc_qdb = Vec::new();
         let mut rid = Vec::new();
-        let mut mmc = mem_cache::default();
         let mut tot_smem = 0_i64;
         mem_collect_smem(
             &fmi,
@@ -6526,13 +6413,10 @@ mod tests {
             &mut query_pos_ar,
             &mut enc_qdb,
             &mut rid,
-            &mut mmc,
             &mut tot_smem,
-            0,
         );
 
         let mut chain_ar = vec![mem_chain_v::default(); seqs.len()];
-        let mut seed_buf = vec![mem_seed_t::default(); 128];
         mem_chain_seeds(
             &fmi,
             &opt,
@@ -6541,8 +6425,6 @@ mod tests {
             i32::try_from(seqs.len()).expect("nseq"),
             0,
             &mut chain_ar,
-            seed_buf.as_mut_ptr(),
-            128,
             &match_array,
             tot_smem,
         );
@@ -6578,11 +6460,12 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         let seqs = vec![
             bseq1_t {
@@ -6604,8 +6487,6 @@ mod tests {
         opt.min_chain_weight = 1;
 
         let mut chain_ar = vec![mem_chain_v::default(); seqs.len()];
-        let mut seed_buf = vec![mem_seed_t::default(); 256];
-        let seed_buf_len = i64::try_from(seed_buf.len()).expect("seed buf len");
         let mut mmc = mem_cache::default();
 
         let ret = mem_kernel1_core(
@@ -6614,8 +6495,6 @@ mod tests {
             &seqs,
             i32::try_from(seqs.len()).expect("nseq"),
             &mut chain_ar,
-            seed_buf.as_mut_ptr(),
-            seed_buf_len,
             &mut mmc,
             0,
         );
@@ -7050,7 +6929,7 @@ mod tests {
     #[test]
     fn sort_classify_partitions_byte_and_word_sw_requests() {
         let mut mmc = mem_cache::default();
-        mmc.seqPairArrayLeft128.push(vec![
+        mmc.seqPairArrayLeft128.extend([
             SeqPair {
                 id: 1,
                 h0: KSW_XBYTE,
@@ -7067,13 +6946,12 @@ mod tests {
                 ..Default::default()
             },
         ]);
-        mmc.seqPairArrayRight128.push(vec![SeqPair::default(); 3]);
 
-        let pos8 = sort_classify(&mut mmc, 3, 0);
+        let pos8 = sort_classify(&mut mmc, 3);
 
         assert_eq!(pos8, 2);
         assert_eq!(
-            mmc.seqPairArrayLeft128[0]
+            mmc.seqPairArrayLeft128
                 .iter()
                 .map(|p| p.id)
                 .collect::<Vec<_>>(),
@@ -7096,10 +6974,11 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         let seqs = vec![
             bseq1_t {
@@ -7122,14 +7001,12 @@ mod tests {
             opt: Some(opt),
             seqs,
             chain_ar: vec![mem_chain_v::default(); 2],
-            seedBuf: vec![mem_seed_t::default(); 2 * AVG_SEEDS_PER_READ],
-            seedBufSize: i64::try_from(2 * AVG_SEEDS_PER_READ).expect("seedBufSize"),
             nreads: 2,
             fmi: Some(fmi),
             ..Default::default()
         };
 
-        worker_bwt(&mut worker, 0, 2, 0);
+        run_worker_chunks_parallel(&mut worker, 2, worker_bwt).unwrap();
 
         assert!(worker.chain_ar.iter().any(|c| c.n > 0));
         fs::remove_dir_all(&dir).expect("cleanup");
@@ -7192,7 +7069,7 @@ mod tests {
             ..Default::default()
         };
 
-        worker_aln(&mut worker, 0, 1, 0);
+        run_worker_chunks_parallel(&mut worker, 1, worker_aln).unwrap();
 
         assert_eq!(worker.regs[0].n, 1);
         assert_eq!((worker.regs[0].a[0].qb, worker.regs[0].a[0].qe), (0, 5));
@@ -7524,7 +7401,11 @@ mod tests {
         let mut s = bseq1_t {
             l_seq: 4,
             name: Some("read-nt4".into()),
-            seq: Some(String::from_utf8(vec![0, 1, 2, 3]).expect("nt4 utf8")),
+            seq: Some(
+                String::from_utf8(vec![0, 1, 2, 3])
+                    .expect("nt4 utf8")
+                    .into(),
+            ),
             qual: None,
             ..Default::default()
         };
@@ -7817,11 +7698,12 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         let seqs = vec![bseq1_t {
             l_seq: 6,
@@ -7846,18 +7728,15 @@ mod tests {
             seqs,
             chain_ar: vec![mem_chain_v::default(); 1],
             regs: vec![mem_alnreg_v::default(); 1],
-            seedBuf: vec![mem_seed_t::default(); 256],
-            seedBufSize: 256,
-            mmc: mem_cache::default(),
             ref_string,
             fmi: Some(fmi),
             ..Default::default()
         };
 
-        worker_bwt(&mut worker, 0, 1, 0);
-        worker_aln(&mut worker, 0, 1, 0);
+        run_worker_chunks_parallel(&mut worker, 1, worker_bwt).unwrap();
+        run_worker_chunks_parallel(&mut worker, 1, worker_aln).unwrap();
         assert!(worker.regs[0].n > 0);
-        worker_sam(&mut worker, 0, 1, 0);
+        run_worker_chunks_parallel(&mut worker, 1, worker_sam).unwrap();
         let sam = worker.seqs[0].sam.as_deref().expect("sam");
         assert!(sam.starts_with("read5\t"), "{sam}");
         assert!(sam.contains("\tchr1\t"), "{sam}");
@@ -7880,11 +7759,12 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         let mut seqs = vec![bseq1_t {
             l_seq: 6,
@@ -7904,14 +7784,11 @@ mod tests {
         let mut worker = worker_t {
             chain_ar: vec![mem_chain_v::default(); 1],
             regs: vec![mem_alnreg_v::default(); 1],
-            seedBuf: vec![mem_seed_t::default(); 256],
-            seedBufSize: 256,
-            mmc: mem_cache::default(),
             fmi: Some(fmi),
             ..Default::default()
         };
 
-        mem_process_seqs(&mut opt, 0, 1, &mut seqs, None, &mut worker);
+        mem_process_seqs(&mut opt, 0, 1, &mut seqs, None, &mut worker).unwrap();
         let sam = seqs[0].sam.as_deref().expect("sam");
         assert!(sam.starts_with("read6\t"), "{sam}");
         assert!(sam.contains("\tchr1\t"), "{sam}");
@@ -7934,11 +7811,12 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         let mut seqs = vec![
             bseq1_t {
@@ -7996,17 +7874,12 @@ mod tests {
             },
         ];
 
-        let aux = ktp_aux_t {
-            opt: Some(Box::new(opt.clone())),
-            ..Default::default()
-        };
         let mut worker = worker_t {
             fmi: Some(fmi),
             ..Default::default()
         };
-        memory_alloc(&aux, &mut worker, 2, opt.n_threads);
 
-        mem_process_seqs(&mut opt, 0, 2, &mut seqs, Some(&pes0), &mut worker);
+        mem_process_seqs(&mut opt, 0, 2, &mut seqs, Some(&pes0), &mut worker).unwrap();
         assert_eq!(worker.pes[0].low, 10);
         assert_eq!(worker.pes[0].high, 20);
         assert_eq!(worker.pes[0].failed, 0);

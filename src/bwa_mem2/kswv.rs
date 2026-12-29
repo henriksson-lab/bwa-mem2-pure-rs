@@ -8,6 +8,8 @@
 //! Port of `bwa-mem2/src/kswv.h` + `bwa-mem2/src/kswv.cpp`.
 
 use crate::bwa_mem2::ksw::{ksw_align2, ksw_i16_slices, ksw_qmax, ksw_u8_slices, KSW_XBYTE};
+#[cfg(target_arch = "x86_64")]
+use crate::simd::SimdLevel;
 
 // --- kswv.h ---
 
@@ -160,14 +162,12 @@ thread_local! {
     };
 }
 
-fn disable_kswv8_avx512() -> bool {
-    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("BWA_DISABLE_KSWV8").is_some())
-}
-
-fn disable_kswv16_avx512() -> bool {
-    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("BWA_DISABLE_KSWV16").is_some())
+pub(crate) fn use_avx512() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if let SimdLevel::Avx512(_) = SimdLevel::get() {
+        return true;
+    }
+    false
 }
 
 #[inline]
@@ -222,9 +222,8 @@ fn max_i8(a: i8, b: i8) -> i8 {
 }
 
 impl kswv {
-    /// Constructor: allocate the SoA scratch buffers (`F8`/`F16`, `H*_0/1/max`,
-    /// `rowMax*`) sized for `numThreads` and the configured max ref/query lengths,
-    /// and seed the scoring parameters.
+    /// Constructor: seed the scoring parameters. The scratch buffers are thread-local and grow on
+    /// demand; the fields `F8`, `H8_0` and so on stay empty.
     #[doc = "Original function: kswv::kswv:114"]
     pub fn ctor(
         o_del: i32,
@@ -233,19 +232,12 @@ impl kswv {
         e_ins: i32,
         w_match: i8,
         w_mismatch: i8,
-        numThreads: i32,
+        _numThreads: i32,
         maxRefLen: Option<i32>,
         maxQerLen: Option<i32>,
     ) -> Self {
-        let num_threads = numThreads.max(1) as usize;
         let max_ref_len = maxRefLen.unwrap_or(MAX_SEQ_LEN_REF_SAM) + 16;
         let max_qer_len = maxQerLen.unwrap_or(MAX_SEQ_LEN_QER_SAM) + 16;
-        let max_ref_us = max_ref_len.max(0) as usize;
-        let max_qer_us = max_qer_len.max(0) as usize;
-        let ref_cap16 = max_ref_us * SIMD_WIDTH16 * num_threads;
-        let qer_cap16 = max_qer_us * SIMD_WIDTH16 * num_threads;
-        let ref_cap8 = max_ref_us * SIMD_WIDTH8 * num_threads;
-        let qer_cap8 = max_qer_us * SIMD_WIDTH8 * num_threads;
         let g_qmax = i32::from(max_i8(max_i8(w_match, w_mismatch), DEFAULT_AMBIG));
         Self {
             m: 5,
@@ -259,16 +251,16 @@ impl kswv {
             w_open: i8::try_from(o_del).unwrap_or(i8::MAX),
             w_extend: i8::try_from(e_del).unwrap_or(i8::MAX),
             w_ambig: DEFAULT_AMBIG,
-            F8: vec![0; qer_cap8],
-            H8_0: vec![0; qer_cap8],
-            H8_max: vec![0; qer_cap8],
-            H8_1: vec![0; qer_cap8],
-            rowMax8: vec![0; ref_cap8],
-            F16: vec![0; qer_cap16],
-            H16_0: vec![0; qer_cap16],
-            H16_max: vec![0; qer_cap16],
-            H16_1: vec![0; qer_cap16],
-            rowMax16: vec![0; ref_cap16],
+            F8: Vec::new(),
+            H8_0: Vec::new(),
+            H8_max: Vec::new(),
+            H8_1: Vec::new(),
+            rowMax8: Vec::new(),
+            F16: Vec::new(),
+            H16_0: Vec::new(),
+            H16_max: Vec::new(),
+            H16_1: Vec::new(),
+            rowMax16: Vec::new(),
             maxRefLen: max_ref_len,
             maxQerLen: max_qer_len,
             g_qmax,
@@ -329,27 +321,48 @@ impl kswv {
         phase: i32,
     ) {
         let total = numPairs as usize;
+        let mut mat = [0_i8; 25];
+        self.bwa_fill_scmat(&mut mat);
+        let q_max = ksw_qmax(self.m, &mat);
+        if !use_avx512() {
+            self.kswv_scalar_lanes_u8(
+                &pairArray[..total],
+                seqBufRef,
+                seqBufQer,
+                aln,
+                &mat,
+                q_max,
+                phase,
+            );
+            return;
+        }
         KSWV_BATCH_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             let (padded, seq1_soa, seq2_soa, _, _) = &mut *scratch;
-            let ref_cap = self.maxRefLen as usize * SIMD_WIDTH8;
-            let qer_cap = self.maxQerLen as usize * SIMD_WIDTH8;
-            if seq1_soa.len() < ref_cap {
-                seq1_soa.resize(ref_cap, 0xff);
-            }
-            if seq2_soa.len() < qer_cap {
-                seq2_soa.resize(qer_cap, 0xff);
-            }
 
             let mut idx = 0_usize;
             while idx + SIMD_WIDTH8 <= total {
                 let lanes = &pairArray[idx..idx + SIMD_WIDTH8];
-                self.kswv_batch8_chunk(
-                    lanes, seqBufRef, seqBufQer, seq1_soa, seq2_soa, aln, idx, numPairs, phase,
-                );
+                if self.fits_lanes(lanes, u8::MAX.into()) {
+                    self.kswv_batch8_chunk(
+                        lanes, seqBufRef, seqBufQer, seq1_soa, seq2_soa, aln, idx, numPairs, phase,
+                    );
+                } else {
+                    self.kswv_scalar_lanes_u8(lanes, seqBufRef, seqBufQer, aln, &mat, q_max, phase);
+                }
                 idx += SIMD_WIDTH8;
             }
-            if idx < total {
+            if idx < total && !self.fits_lanes(&pairArray[idx..total], u8::MAX.into()) {
+                self.kswv_scalar_lanes_u8(
+                    &pairArray[idx..total],
+                    seqBufRef,
+                    seqBufQer,
+                    aln,
+                    &mat,
+                    q_max,
+                    phase,
+                );
+            } else if idx < total {
                 padded.clear();
                 padded.resize(SIMD_WIDTH8, SeqPair::default());
                 let tail = &pairArray[idx..total];
@@ -374,14 +387,26 @@ impl kswv {
         });
     }
 
+    /// Whether the positions and scores of these pairs fit the lanes of the AVX-512 kernels.
+    /// Upstream wraps around if they do not.
+    fn fits_lanes(&self, pairs: &[SeqPair], max_query: i32) -> bool {
+        let max = i32::from(i16::MAX) - 16;
+        pairs.iter().all(|p| {
+            // The end of a hit is increased by up to `len2` in the search for the second best one.
+            p.len2 <= max_query.min(max)
+                && p.len1 <= max - p.len2
+                && p.len2 * i32::from(self.w_match) <= max
+        })
+    }
+
     #[inline]
     fn kswv_batch8_chunk(
         &self,
         lanes: &[SeqPair],
         seqBufRef: &[u8],
         seqBufQer: &[u8],
-        seq1_soa: &mut [u8],
-        seq2_soa: &mut [u8],
+        seq1_soa: &mut Vec<u8>,
+        seq2_soa: &mut Vec<u8>,
         aln: &mut [kswr_t],
         offset: usize,
         numPairs: i32,
@@ -399,14 +424,14 @@ impl kswv {
         }
         let max_len1_usize = max_len1 as usize;
         let max_len2_usize = max_len2 as usize;
-        // Caller (kswv_batch_wrapper8) sized seq1_soa to maxRefLen*SIMD_WIDTH8 and seq2_soa to
-        // maxQerLen*SIMD_WIDTH8. Per-row writes use indices k*SIMD_WIDTH8 + j with k <= max_len{1,2}
-        // and j < SIMD_WIDTH8, so the maximum write offset is max_len*SIMD_WIDTH8 + (SIMD_WIDTH8-1)
-        // = (max_len+1)*SIMD_WIDTH8 - 1. Validate the SoA buffers cover that range up front.
         let s1_used = (max_len1_usize + 1) * SIMD_WIDTH8;
         let s2_used = (max_len2_usize + 1) * SIMD_WIDTH8;
-        assert!(seq1_soa.len() >= s1_used);
-        assert!(seq2_soa.len() >= s2_used);
+        if seq1_soa.len() < s1_used {
+            seq1_soa.resize(s1_used, 0xff);
+        }
+        if seq2_soa.len() < s2_used {
+            seq2_soa.resize(s2_used, 0xff);
+        }
         // Pre-fill the chunk's used range to 0xff (the AMBIG sentinel). This replaces the per-lane
         // strided pad loops at indices k*SIMD_WIDTH8 + j for k in [len, max_len], which would issue
         // 64-stride byte writes; a contiguous fill is far more cache-friendly.
@@ -419,7 +444,8 @@ impl kswv {
         for (j, sp) in lanes.iter().copied().enumerate() {
             let idr = sp.idr as usize;
             let len1 = sp.len1 as usize;
-            let seq1 = unsafe { seqBufRef.get_unchecked(idr..idr + len1) };
+            let seq1 = &seqBufRef[idr..idr + len1];
+            // SAFETY of the writes: `k <= max_len1`, `j < SIMD_WIDTH8`, and likewise below.
             for k in 0..len1 {
                 let b = unsafe { *seq1.get_unchecked(k) };
                 unsafe { *seq1_soa_ptr.add(k * SIMD_WIDTH8 + j) = b };
@@ -432,10 +458,10 @@ impl kswv {
             let idq = sp.idq as usize;
             let len2 = sp.len2 as usize;
             let quanta = ((sp.len2 + 16 - 1) / 16 * 16) as usize;
-            let seq2 = unsafe { seqBufQer.get_unchecked(idq..idq + len2) };
+            let seq2 = &seqBufQer[idq..idq + len2];
             for k in 0..len2 {
                 let b = unsafe { *seq2.get_unchecked(k) };
-                let v = b + (b & 4);
+                let v = b.wrapping_add(b & 4);
                 unsafe { *seq2_soa_ptr.add(k * SIMD_WIDTH8 + j) = v };
             }
             for k in len2..quanta {
@@ -489,22 +515,41 @@ impl kswv {
         phase: i32,
     ) {
         let total = numPairs as usize;
+        let mut mat = [0_i8; 25];
+        self.bwa_fill_scmat(&mut mat);
+        let q_max = ksw_qmax(self.m, &mat);
         #[cfg(target_arch = "x86_64")]
         {
-            if std::is_x86_feature_detected!("avx512bw") && !disable_kswv16_avx512() {
+            if use_avx512() {
                 KSWV_BATCH_SCRATCH.with(|cell| {
                     let mut scratch = cell.borrow_mut();
                     let (padded, _, _, seq1_soa, seq2_soa) = &mut *scratch;
                     let mut idx = 0_usize;
                     while idx + SIMD_WIDTH16 <= total {
                         let lanes = &pairArray[idx..idx + SIMD_WIDTH16];
-                        self.kswv_batch16_chunk_avx512(
-                            lanes, seqBufRef, seqBufQer, seq1_soa, seq2_soa, aln, idx, numPairs,
-                            phase,
-                        );
+                        if self.fits_lanes(lanes, i16::MAX.into()) {
+                            self.kswv_batch16_chunk_avx512(
+                                lanes, seqBufRef, seqBufQer, seq1_soa, seq2_soa, aln, idx,
+                                numPairs, phase,
+                            );
+                        } else {
+                            self.kswv_scalar_lanes_i16(
+                                lanes, seqBufRef, seqBufQer, aln, &mat, q_max, phase,
+                            );
+                        }
                         idx += SIMD_WIDTH16;
                     }
-                    if idx < total {
+                    if idx < total && !self.fits_lanes(&pairArray[idx..total], i16::MAX.into()) {
+                        self.kswv_scalar_lanes_i16(
+                            &pairArray[idx..total],
+                            seqBufRef,
+                            seqBufQer,
+                            aln,
+                            &mat,
+                            q_max,
+                            phase,
+                        );
+                    } else if idx < total {
                         padded.clear();
                         padded.resize(SIMD_WIDTH16, SeqPair::default());
                         let tail = &pairArray[idx..total];
@@ -530,12 +575,15 @@ impl kswv {
                 return;
             }
         }
-        let mut mat = [0_i8; 25];
-        self.bwa_fill_scmat(&mut mat);
-        let q_max = ksw_qmax(self.m, &mat);
-        for chunk in pairArray[..total].chunks(SIMD_WIDTH16) {
-            self.kswv_scalar_lanes_i16(chunk, seqBufRef, seqBufQer, aln, &mat, q_max, phase);
-        }
+        self.kswv_scalar_lanes_i16(
+            &pairArray[..total],
+            seqBufRef,
+            seqBufQer,
+            aln,
+            &mat,
+            q_max,
+            phase,
+        );
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -575,9 +623,10 @@ impl kswv {
         //   seq1: 4→15. Decompose: 15-4=11; add 11 when bit-4 of b is set.
         //   seq2: 4→16. Decompose: 16-4=12; add 12 when bit-4 of b is set.
         for (lane, sp) in lanes.iter().copied().enumerate() {
-            let seq1 = &seqBufRef[sp.idr as usize..];
+            let seq1 = &seqBufRef[sp.idr as usize..][..sp.len1 as usize];
             let seq1_ptr = seq1_soa.as_mut_ptr();
             let len1 = sp.len1 as usize;
+            // SAFETY of the writes: `k <= max_len1`, `lane < SIMD_WIDTH16`, and likewise below.
             for k in 0..len1 {
                 let base = unsafe { *seq1.get_unchecked(k) };
                 let bit4 = (base & 4) >> 2; // 0 or 1
@@ -585,7 +634,7 @@ impl kswv {
                 unsafe { *seq1_ptr.add(k * SIMD_WIDTH16 + lane) = v };
             }
 
-            let seq2 = &seqBufQer[sp.idq as usize..];
+            let seq2 = &seqBufQer[sp.idq as usize..][..sp.len2 as usize];
             let seq2_ptr = seq2_soa.as_mut_ptr();
             let len2 = sp.len2 as usize;
             let quanta = ((sp.len2 + 8 - 1) / 8 * 8) as usize;
@@ -626,34 +675,25 @@ impl kswv {
         q_max: u8,
         phase: i32,
     ) {
-        unsafe {
-            for &sp in lanes {
-                let ind = sp.regid as usize;
-                let target_start = sp.idr as usize;
-                let query_start = sp.idq as usize;
-                let target_len = sp.len1 as usize;
-                let query_len = sp.len2 as usize;
-                let target =
-                    std::slice::from_raw_parts(seqBufRef.as_ptr().add(target_start), target_len);
-                let query =
-                    std::slice::from_raw_parts(seqBufQer.as_ptr().add(query_start), query_len);
-                let ks = ksw_i16_slices(
-                    query, self.m, mat, q_max, sp.len1, target, self.o_del, self.e_del, self.o_ins,
-                    self.e_ins, sp.h0,
-                );
-                let a = aln.get_unchecked_mut(ind);
-                if phase != 0 {
-                    if a.score == ks.score {
-                        a.tb = a.te - ks.te;
-                        a.qb = a.qe - ks.qe;
-                    }
-                } else {
-                    a.score = ks.score;
-                    a.te = ks.te;
-                    a.qe = ks.qe;
-                    a.score2 = ks.score2;
-                    a.te2 = ks.te2;
+        for &sp in lanes {
+            let target = &seqBufRef[sp.idr as usize..][..sp.len1 as usize];
+            let query = &seqBufQer[sp.idq as usize..][..sp.len2 as usize];
+            let ks = ksw_i16_slices(
+                query, self.m, mat, q_max, sp.len1, target, self.o_del, self.e_del, self.o_ins,
+                self.e_ins, sp.h0,
+            );
+            let a = &mut aln[sp.regid as usize];
+            if phase != 0 {
+                if a.score == ks.score {
+                    a.tb = a.te - ks.te;
+                    a.qb = a.qe - ks.qe;
                 }
+            } else {
+                a.score = ks.score;
+                a.te = ks.te;
+                a.qe = ks.qe;
+                a.score2 = ks.score2;
+                a.te2 = ks.te2;
             }
         }
     }
@@ -757,6 +797,8 @@ impl kswv {
         1
     }
 
+    /// # Safety
+    /// The CPU must have AVX-512BW.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512bw")]
     #[allow(clippy::too_many_arguments)]
@@ -784,6 +826,8 @@ impl kswv {
         })
     }
 
+    /// # Safety
+    /// The CPU must have AVX-512BW.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512bw")]
     #[allow(clippy::too_many_arguments)]
@@ -818,6 +862,12 @@ impl kswv {
 
         let nrow_us = nrow.max(0) as usize;
         let ncol_us = ncol.max(0) as usize;
+        // SAFETY of all blocks below: rows are below `nrow` and columns below `ncol`. The two
+        // sequence buffers have a vector for each, as checked here, and the DP rows one more. The
+        // other loads are from arrays of one or two whole vectors on the stack.
+        assert!(
+            seq1_soa.len() >= nrow_us * SIMD_WIDTH16 && seq2_soa.len() >= ncol_us * SIMD_WIDTH16
+        );
         let dp_len = (ncol_us + 1) * SIMD_WIDTH16;
         h0.clear();
         h0.resize(dp_len, 0);
@@ -834,10 +884,10 @@ impl kswv {
         let zero = _mm512_setzero_si512();
         let one = _mm512_set1_epi16(1);
         let minus1 = _mm512_set1_epi16(-1);
-        let e_del = _mm512_set1_epi16(self.e_del as i16);
-        let oe_del = _mm512_set1_epi16((self.o_del + self.e_del) as i16);
-        let e_ins = _mm512_set1_epi16(self.e_ins as i16);
-        let oe_ins = _mm512_set1_epi16((self.o_ins + self.e_ins) as i16);
+        let e_del = _mm512_set1_epi16(self.e_del.clamp(0, i16::MAX.into()) as i16);
+        let oe_del = _mm512_set1_epi16((self.o_del + self.e_del).clamp(0, i16::MAX.into()) as i16);
+        let e_ins = _mm512_set1_epi16(self.e_ins.clamp(0, i16::MAX.into()) as i16);
+        let oe_ins = _mm512_set1_epi16((self.o_ins + self.e_ins).clamp(0, i16::MAX.into()) as i16);
 
         let mut perm = [0_i16; SIMD_WIDTH16];
         perm[0] = i16::from(self.w_match);
@@ -1099,7 +1149,8 @@ impl kswv {
     ) -> i32 {
         #[cfg(target_arch = "x86_64")]
         {
-            if std::is_x86_feature_detected!("avx512bw") && !disable_kswv8_avx512() {
+            if use_avx512() {
+                // SAFETY: the CPU has AVX-512BW.
                 return unsafe {
                     self.kswv512_u8_avx512(
                         seq1SoA, seq2SoA, _nrow, _ncol, p, aln, po_ind, numPairs, phase,
@@ -1146,6 +1197,8 @@ impl kswv {
         1
     }
 
+    /// # Safety
+    /// The CPU must have AVX-512BW.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512bw")]
     #[allow(clippy::too_many_arguments)]
@@ -1173,6 +1226,8 @@ impl kswv {
         })
     }
 
+    /// # Safety
+    /// The CPU must have AVX-512BW.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512bw")]
     #[allow(clippy::too_many_arguments)]
@@ -1215,6 +1270,10 @@ impl kswv {
 
         let nrow_us = nrow.max(0) as usize;
         let ncol_us = ncol.max(0) as usize;
+        // SAFETY of all blocks below: rows are below `nrow` and columns below `ncol`. The two
+        // sequence buffers have a vector for each, as checked here, and the DP rows one more. The
+        // other loads are from arrays of one or two whole vectors on the stack.
+        assert!(seq1_soa.len() >= nrow_us * SIMD_WIDTH8 && seq2_soa.len() >= ncol_us * SIMD_WIDTH8);
         let dp_len = (ncol_us + 1) * SIMD_WIDTH8;
         h0.clear();
         h0.resize(dp_len, 0);
@@ -1281,10 +1340,10 @@ impl kswv {
         }
         let minsc_v = unsafe { load_u8x64(minsc.as_ptr()) };
         let endsc_v = unsafe { load_u8x64(endsc.as_ptr()) };
-        let e_del = _mm512_set1_epi8(self.e_del as i8);
-        let oe_del = _mm512_set1_epi8((self.o_del + self.e_del) as i8);
-        let e_ins = _mm512_set1_epi8(self.e_ins as i8);
-        let oe_ins = _mm512_set1_epi8((self.o_ins + self.e_ins) as i8);
+        let e_del = _mm512_set1_epi8(self.e_del.clamp(0, 255) as u8 as i8);
+        let oe_del = _mm512_set1_epi8((self.o_del + self.e_del).clamp(0, 255) as u8 as i8);
+        let e_ins = _mm512_set1_epi8(self.e_ins.clamp(0, 255) as u8 as i8);
+        let oe_ins = _mm512_set1_epi8((self.o_ins + self.e_ins).clamp(0, 255) as u8 as i8);
         let five = _mm512_set1_epi8(5);
 
         let mut gmax = zero;
@@ -1891,17 +1950,6 @@ mod tests {
     }
 
     #[test]
-    fn ctor_allocates_expected_buffers() {
-        let k = kswv::ctor(6, 1, 6, 1, 1, -4, 2, Some(32), Some(16));
-        assert_eq!(k.m, 5);
-        assert_eq!(k.maxRefLen, 48);
-        assert_eq!(k.maxQerLen, 32);
-        assert!(!k.F16.is_empty());
-        assert!(!k.H16_0.is_empty());
-        assert!(!k.rowMax16.is_empty());
-    }
-
-    #[test]
     fn ksw_qinit_builds_segmented_profile_shapes() {
         let k = kswv::ctor(6, 1, 6, 1, 1, -4, 1, None, None);
         let mat = score_mat();
@@ -1941,8 +1989,8 @@ mod tests {
         for lane in 0..(SIMD_WIDTH8 + 7) {
             let len1 = 9 + (lane % 11) as i32;
             let len2 = 8 + (lane % 9) as i32;
-            let idr = i32::try_from(seq_ref.len()).expect("idr");
-            let idq = i32::try_from(seq_qer.len()).expect("idq");
+            let idr = seq_ref.len() as i64;
+            let idq = seq_qer.len() as i64;
             for i in 0..usize::try_from(len1).expect("len1") {
                 seq_ref.push(((i + lane) & 3) as u8);
             }
@@ -2024,8 +2072,8 @@ mod tests {
         for lane in 0..SIMD_WIDTH16 {
             let len1 = 12 + (lane % 7) as i32;
             let len2 = 10 + (lane % 5) as i32;
-            let idr = i32::try_from(seq_ref.len()).expect("idr");
-            let idq = i32::try_from(seq_qer.len()).expect("idq");
+            let idr = seq_ref.len() as i64;
+            let idq = seq_qer.len() as i64;
             for i in 0..usize::try_from(len1).expect("len1") {
                 seq_ref.push(((i + lane) & 3) as u8);
             }

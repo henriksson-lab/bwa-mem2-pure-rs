@@ -2,6 +2,7 @@
 name = "bwa-mem2-pure-rs"
 version = "0.2.2"
 edition = "2021"
+rust-version = "1.89"
 autobins = false
 description = "Faithful Rust translation of bwa-mem2 for Burrows-Wheeler based sequence alignment"
 readme = "README.md"
@@ -12,16 +13,24 @@ categories = ["science"]
 include = [
     "/Cargo.toml",
     "/README.md",
+    "/DEVIATIONS.md",
     "/LICENSE",
     "/examples/**",
     "/src/lib.rs",
     "/src/bin/bwa-mem2-rs.rs",
+    "/src/error.rs",
+    "/src/input.rs",
     "/src/mem_api.rs",
     "/src/output.rs",
+    "/src/simd.rs",
     "/src/support.rs",
     "/src/bwa_mem2/**",
+    "/scripts/benchmark-median-real-data.sh",
     "/scripts/benchmark-real-data.sh",
+    "/scripts/bsw-conformance.sh",
+    "/scripts/bsw-conformance/**",
     "/scripts/conformance-bwa.sh",
+    "/scripts/conformance-index-matrix.sh",
     "/scripts/conformance-real-data-matrix.sh",
     "/scripts/download-real-world-fixtures.py",
     "/scripts/regression-simd16-a5.sh",
@@ -38,6 +47,7 @@ required-features = ["cli"]
 [dependencies]
 clap = { version = "4", features = ["derive"], optional = true }
 cpu-time = "1.0"
+fearless_simd = "1.4"
 flate2 = "1"
 libc = "0.2"
 mimalloc = { version = "0.1", default-features = false, optional = true }
@@ -49,6 +59,8 @@ cli = ["dep:clap", "remote"]
 default = ["remote"]
 remote = ["dep:ureq"]
 mimalloc = ["dep:mimalloc"]
+# Check the whole contents of an index when it is loaded, not only its sizes and totals.
+validateinput = []
 
 [profile.release]
 lto = "fat"

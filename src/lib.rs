@@ -5,10 +5,46 @@
     non_upper_case_globals
 )]
 
-pub mod bwa_mem2;
+//! Rust translation of the [bwa-mem2](https://github.com/bwa-mem2/bwa-mem2) short-read aligner.
+//!
+//! [`mem_api::MemAligner`] aligns read pairs in memory. The fastest vector instructions that the
+//! CPU has are picked at run time. The translated functions themselves are not public.
+
+/// Like `eprintln!` of the standard library, which panics if stderr cannot be written to. A full
+/// disk under the log is no reason to stop.
+#[cfg(not(test))]
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+/// Like [`eprintln!`], but without the line end.
+#[cfg(not(test))]
+macro_rules! eprint {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+mod bwa_mem2;
+mod error;
+mod input;
 pub mod mem_api;
 pub mod output;
+mod simd;
 mod support;
+
+pub use error::{Error, Result};
+
+/// Entry point of the `bwa-mem2-rs` binary. Returns the exit code.
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub fn cli_main(argv: &[String]) -> i32 {
+    bwa_mem2::main::main(argv)
+}
 
 #[cfg(test)]
 mod tests {
@@ -69,24 +105,6 @@ mod tests {
             exposed.is_empty(),
             "stub without tracked function: {exposed:?}"
         );
-    }
-
-    #[test]
-    fn placeholder_only_modules_are_not_public_api() {
-        let mod_rs =
-            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bwa_mem2/mod.rs"))
-                .expect("read bwa_mem2 mod.rs");
-
-        for module in ["khash", "kthread", "memcpy_bwamem", "profiling"] {
-            assert!(
-                !mod_rs.contains(&format!("pub mod {module};")),
-                "placeholder-only module unexpectedly exposed as public API: {module}"
-            );
-            assert!(
-                mod_rs.contains(&format!("pub(crate) mod {module};")),
-                "placeholder-only module should remain crate-private: {module}"
-            );
-        }
     }
 
     #[test]

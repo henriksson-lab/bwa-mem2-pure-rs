@@ -7,10 +7,11 @@
 
 //! Port of `bwa-mem2/src/bntseq.h` + `bwa-mem2/src/bntseq.cpp`.
 
-use flate2::read::MultiGzDecoder;
+use crate::bwa_mem2::kseq::{kseq_read, kseq_t};
+use crate::error::{Error, Result};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Write};
+use std::io::{self, BufRead, BufWriter, Write};
 use std::path::Path;
 
 // --- bntseq.h ---
@@ -84,64 +85,79 @@ mod tests_h {
 
 // --- bntseq.cpp ---
 
-fn parse_i64(text: &str, ctx: &str) -> i64 {
-    text.parse()
-        .unwrap_or_else(|_| panic!("parse error reading {ctx}"))
+/// Reads the lines of a text file of the index.
+struct LineReader<'a> {
+    path: &'a str,
+    /// Descriptions may be in any encoding.
+    text: String,
+    /// Whether `text` has replacement characters for bytes that are not UTF-8.
+    lossy: bool,
+    pos: usize,
 }
 
-fn parse_i32(text: &str, ctx: &str) -> i32 {
-    text.parse()
-        .unwrap_or_else(|_| panic!("parse error reading {ctx}"))
-}
-
-fn parse_u32(text: &str, ctx: &str) -> u32 {
-    text.parse()
-        .unwrap_or_else(|_| panic!("parse error reading {ctx}"))
-}
-
-fn next_line(lines: &mut impl Iterator<Item = std::io::Result<String>>, ctx: &str) -> String {
-    lines
-        .next()
-        .unwrap_or_else(|| panic!("Error reading {ctx} : Unexpected end of file"))
-        .unwrap_or_else(|e| panic!("Error reading {ctx} : {e}"))
-}
-
-fn split_header<'a>(line: &'a str, ctx: &str) -> (&'a str, &'a str, &'a str) {
-    let first_end = line
-        .find(char::is_whitespace)
-        .unwrap_or_else(|| panic!("parse error reading {ctx}"));
-    let first = &line[..first_end];
-    let rest = line[first_end..].trim_start();
-    let second_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-    let second = &rest[..second_end];
-    if second.is_empty() {
-        panic!("parse error reading {ctx}");
+impl<'a> LineReader<'a> {
+    fn open(path: &'a str) -> Result<Self> {
+        let bytes =
+            std::fs::read(path).map_err(|e| Error::io(format!("fail to open file '{path}'"), e))?;
+        Ok(Self {
+            path,
+            lossy: std::str::from_utf8(&bytes).is_err(),
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            pos: 0,
+        })
     }
-    let tail = &rest[second_end..];
-    (first, second, tail)
+
+    fn next_line(&mut self) -> Result<&str> {
+        let rest = &self.text[self.pos..];
+        if rest.is_empty() {
+            return Err(Error::InvalidIndex(format!(
+                "unexpected end of file '{}'",
+                self.path
+            )));
+        }
+        let line = rest.split('\n').next().unwrap_or_default();
+        self.pos = (self.pos + line.len() + 1).min(self.text.len());
+        Ok(line)
+    }
+
+    /// Read a line of exactly `N` numbers.
+    fn next_numbers<const N: usize>(&mut self) -> Result<[i64; N]> {
+        let path = self.path;
+        let mut fields = self.next_line()?.split_ascii_whitespace();
+        let mut out = [0; N];
+        for value in &mut out {
+            *value = parse(fields.next(), path)?;
+        }
+        Ok(out)
+    }
+}
+
+fn parse<T: std::str::FromStr>(field: Option<&str>, path: &str) -> Result<T> {
+    field
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| Error::InvalidIndex(format!("parse error reading '{path}'")))
+}
+
+/// Split off the first word, as `fscanf("%s")` does.
+fn split_word(line: &str) -> (&str, &str) {
+    let line = line.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let end = line
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(line.len());
+    line.split_at(end)
 }
 
 #[inline(always)]
 fn get_pac(pac: &[u8], l: i64) -> u8 {
     let idx = (l >> 2) as usize;
     let shift = ((!l) & 3) << 1;
-    // Caller (bns_get_seq) bounds-checks beg/end against l_pac before iterating, so idx is in
-    // range. Skip the bounds check to keep this inlined; bns_get_seq is in the chain-extension
-    // hot path (showed 1.2% in profile).
-    unsafe { (*pac.get_unchecked(idx) >> shift) & 3 }
+    (pac[idx] >> shift) & 3
 }
 
 fn set_pac(pac: &mut [u8], l: i64, c: u8) {
     let idx = usize::try_from(l >> 2).expect("pac index overflow");
     let shift = ((!l) & 3) << 1;
     pac[idx] |= c << shift;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SequenceRecord {
-    name: String,
-    comment: Option<String>,
-    seq: Vec<u8>,
 }
 
 #[inline]
@@ -156,201 +172,153 @@ fn nt4(c: u8) -> u8 {
     }
 }
 
-pub(crate) fn gzip_or_plain_reader_from_read(
-    mut reader: Box<dyn Read>,
-) -> std::io::Result<Box<dyn Read>> {
-    let mut magic = [0_u8; 2];
-    let n = reader.read(&mut magic)?;
-    let prefix = magic[..n].to_vec();
-    let replay = Box::new(Cursor::new(prefix).chain(reader));
-    if n == 2 && magic == [0x1f, 0x8b] {
-        Ok(Box::new(MultiGzDecoder::new(replay)))
-    } else {
-        Ok(replay)
-    }
-}
-
-fn parse_fasta<R: BufRead>(reader: R) -> Vec<SequenceRecord> {
-    read_sequence_records(reader).expect("read fasta")
-}
-
-fn read_sequence_records(reader: impl BufRead) -> std::io::Result<Vec<SequenceRecord>> {
-    let mut records = Vec::new();
-    let lines = reader.lines().collect::<std::io::Result<Vec<_>>>()?;
-    let mut i = 0;
-    while i < lines.len() {
-        let line = &lines[i];
-        let Some(marker) = line.as_bytes().first().copied() else {
-            i += 1;
-            continue;
-        };
-        if marker != b'>' && marker != b'@' {
-            i += 1;
-            continue;
-        }
-
-        let rest = &line[1..];
-        let mut parts = rest.splitn(2, char::is_whitespace);
-        let name = parts.next().unwrap_or("").to_string();
-        let comment = parts
-            .next()
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        i += 1;
-
-        let mut seq = Vec::new();
-        if marker == b'>' {
-            while i < lines.len() && !matches!(lines[i].as_bytes().first(), Some(b'>')) {
-                if !lines[i].is_empty() {
-                    seq.extend_from_slice(lines[i].as_bytes());
-                }
-                i += 1;
-            }
-        } else {
-            while i < lines.len() && !lines[i].starts_with('+') {
-                seq.extend_from_slice(lines[i].as_bytes());
-                i += 1;
-            }
-            if i < lines.len() && lines[i].starts_with('+') {
-                i += 1;
-                let mut qual_len = 0_usize;
-                while i < lines.len() && qual_len < seq.len() {
-                    qual_len += lines[i].len();
-                    i += 1;
-                }
-            }
-        }
-        records.push(SequenceRecord { name, comment, seq });
-    }
-    Ok(records)
-}
-
 /// Write the `.ann` and `.amb` companion files for a `bntseq_t`.
 ///
 /// `.ann` lists each contig's gi, name, comment, offset, length, and
 /// ambiguous-base count; `.amb` lists the ambiguous-base runs. Used
 /// by `bns_fasta2bntseq` at the end of `bwa index`.
 #[doc = "Original function: bns_dump:73"]
-pub fn bns_dump(bns: &bntseq_t, prefix: &str) {
-    let ann_name = format!("{prefix}.ann");
-    let amb_name = format!("{prefix}.amb");
-
+pub fn bns_dump(bns: &bntseq_t, prefix: &str) -> Result<()> {
     // dump .ann
-    {
-        let fp = File::create(&ann_name)
-            .unwrap_or_else(|e| panic!("fail to open file '{ann_name}' : {e}"));
-        let mut w = BufWriter::new(fp);
-        writeln!(w, "{} {} {}", bns.l_pac, bns.n_seqs, bns.seed).expect("write ann header");
+    write_file(&format!("{prefix}.ann"), |w| {
+        writeln!(w, "{} {} {}", bns.l_pac, bns.n_seqs, bns.seed)?;
         for ann in &bns.anns {
-            write!(w, "{} {}", ann.gi, ann.name).expect("write ann name");
+            write!(w, "{} {}", ann.gi, ann.name)?;
             if !ann.anno.is_empty() {
-                writeln!(w, " {}", ann.anno).expect("write ann comment");
-            } else {
-                writeln!(w).expect("write ann newline");
+                write!(w, " {}", ann.anno)?;
             }
-            writeln!(w, "{} {} {}", ann.offset, ann.len, ann.n_ambs).expect("write ann body");
+            writeln!(w, "\n{} {} {}", ann.offset, ann.len, ann.n_ambs)?;
         }
-        w.flush().expect("flush ann");
-    }
-
+        Ok(())
+    })?;
     // dump .amb
-    {
-        let fp = File::create(&amb_name)
-            .unwrap_or_else(|e| panic!("fail to open file '{amb_name}' : {e}"));
-        let mut w = BufWriter::new(fp);
-        writeln!(w, "{} {} {}", bns.l_pac, bns.n_seqs, bns.n_holes).expect("write amb header");
+    write_file(&format!("{prefix}.amb"), |w| {
+        writeln!(w, "{} {} {}", bns.l_pac, bns.n_seqs, bns.n_holes)?;
         for amb in &bns.ambs {
-            writeln!(w, "{} {} {}", amb.offset, amb.len, amb.amb as char).expect("write amb body");
+            write!(w, "{} {} ", amb.offset, amb.len)?;
+            w.write_all(&[amb.amb, b'\n'])?;
         }
-        w.flush().expect("flush amb");
-    }
+        Ok(())
+    })
+}
+
+/// Create `path` and let `f` fill it. Errors of the final flush are reported too.
+pub(crate) fn write_file(
+    path: &str,
+    f: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> Result<()> {
+    (|| {
+        let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
+        f(&mut w)?;
+        w.flush()
+    })()
+    .map_err(|e| Error::io(format!("failed to write '{path}'"), e))
 }
 
 /// Reconstruct a `bntseq_t` from explicit `.ann`/`.amb`/`.pac` paths.
 ///
-/// Parses contig metadata and ambiguous-base runs, opens the `.pac`
-/// for later random access, and asserts that the `.ann` and `.amb`
-/// headers agree on `l_pac` and `n_seqs`.
+/// Parses contig metadata and ambiguous-base runs and opens the `.pac` for later random access.
+/// The searches in these tables rely on their order, so anything inconsistent is an error.
 #[doc = "Original function: bns_restore_core:106"]
-pub fn bns_restore_core(ann_filename: &str, amb_filename: &str, pac_filename: &str) -> bntseq_t {
-    // read .ann
-    let ann_file = File::open(ann_filename)
-        .unwrap_or_else(|e| panic!("fail to open file '{ann_filename}' : {e}"));
-    let mut ann_lines = BufReader::new(ann_file).lines();
-    let header = next_line(&mut ann_lines, ann_filename);
-    let mut fields = header.split_whitespace();
-    let l_pac = parse_i64(fields.next().unwrap_or(""), ann_filename);
-    let n_seqs = parse_i32(fields.next().unwrap_or(""), ann_filename);
-    let seed = parse_u32(fields.next().unwrap_or(""), ann_filename);
+pub fn bns_restore_core(
+    ann_filename: &str,
+    amb_filename: &str,
+    pac_filename: &str,
+) -> Result<bntseq_t> {
+    let invalid = |path: &str, what: &str| Error::InvalidIndex(format!("'{path}': {what}"));
 
+    // read .ann
+    let mut lines = LineReader::open(ann_filename)?;
+    let [l_pac, n_seqs, seed] = lines.next_numbers()?;
     let mut bns = bntseq_t {
         l_pac,
-        n_seqs,
-        seed,
-        anns: Vec::with_capacity(n_seqs as usize),
+        seed: seed as u32,
         ..Default::default()
     };
-
+    let mut offset = 0;
+    let lossy = lines.lossy;
     for _ in 0..n_seqs {
         // read gi and sequence name; remainder of header line is the FASTA comment ("anno"),
         // skipping the leading space. " (null)" placeholder collapses to an empty anno.
-        let seq_header = next_line(&mut ann_lines, ann_filename);
-        let (gi, name, tail) = split_header(&seq_header, ann_filename);
-        let anno = if tail.len() > 1 && tail != " (null)" {
-            tail[1..].to_string()
-        } else {
-            String::new()
+        let (gi, rest) = split_word(lines.next_line()?);
+        let (name, tail) = split_word(rest);
+        let anno = match tail.get(1..) {
+            Some(anno) if anno != "(null)" => anno.to_string(),
+            _ => String::new(),
         };
-        // read the rest: offset, len, n_ambs
-        let metrics = next_line(&mut ann_lines, ann_filename);
-        let mut metrics_fields = metrics.split_whitespace();
-        let offset = parse_i64(metrics_fields.next().unwrap_or(""), ann_filename);
-        let len = parse_i32(metrics_fields.next().unwrap_or(""), ann_filename);
-        let n_ambs = parse_i32(metrics_fields.next().unwrap_or(""), ann_filename);
+        let gi = parse(Some(gi), ann_filename)?;
+        if name.is_empty() {
+            return Err(invalid(ann_filename, "a sequence has no name"));
+        }
+        // An index of upstream can have such names. `add1` refuses them.
+        if lossy && name.contains(char::REPLACEMENT_CHARACTER) {
+            return Err(invalid(
+                ann_filename,
+                &format!("the name of sequence `{name}` is not valid UTF-8"),
+            ));
+        }
+        let name = name.to_string();
+        // read the rest
+        let [ann_offset, len, n_ambs] = lines.next_numbers()?;
+        let (Ok(len), Ok(n_ambs)) = (u32::try_from(len), i32::try_from(n_ambs)) else {
+            return Err(invalid(ann_filename, "a sequence length is out of range"));
+        };
+        let Ok(len) = i32::try_from(len) else {
+            return Err(invalid(ann_filename, "a sequence is too long"));
+        };
+        if ann_offset != offset {
+            return Err(invalid(ann_filename, "the sequences are not contiguous"));
+        }
+        offset += i64::from(len);
         bns.anns.push(bntann1_t {
-            offset,
+            offset: ann_offset,
             len,
             n_ambs,
-            gi: parse_u32(gi, ann_filename),
+            gi,
             is_alt: 0,
-            name: name.to_string(),
+            name,
             anno,
         });
     }
+    if offset != l_pac || l_pac == 0 {
+        return Err(invalid(ann_filename, "wrong total length"));
+    }
+    bns.n_seqs = i32::try_from(n_seqs).map_err(|_| invalid(ann_filename, "too many sequences"))?;
 
     // read .amb
-    let amb_file = File::open(amb_filename)
-        .unwrap_or_else(|e| panic!("fail to open file '{amb_filename}' : {e}"));
-    let mut amb_lines = BufReader::new(amb_file).lines();
-    let amb_header = next_line(&mut amb_lines, amb_filename);
-    let mut amb_fields = amb_header.split_whitespace();
-    let amb_l_pac = parse_i64(amb_fields.next().unwrap_or(""), amb_filename);
-    let amb_n_seqs = parse_i32(amb_fields.next().unwrap_or(""), amb_filename);
-    let n_holes = parse_i32(amb_fields.next().unwrap_or(""), amb_filename);
-    assert!(
-        amb_l_pac == bns.l_pac && amb_n_seqs == bns.n_seqs,
-        "inconsistent .ann and .amb files."
-    );
-    bns.n_holes = n_holes;
-    bns.ambs = Vec::with_capacity(n_holes as usize);
+    let mut lines = LineReader::open(amb_filename)?;
+    let [amb_l_pac, amb_n_seqs, n_holes] = lines.next_numbers()?;
+    if amb_l_pac != l_pac || amb_n_seqs != n_seqs {
+        return Err(Error::InvalidIndex(
+            "inconsistent .ann and .amb files".into(),
+        ));
+    }
+    bns.n_holes = i32::try_from(n_holes)
+        .ok()
+        .filter(|&n| n >= 0)
+        .ok_or_else(|| invalid(amb_filename, "wrong number of holes"))?;
+    let mut end = 0;
     for _ in 0..n_holes {
-        let line = next_line(&mut amb_lines, amb_filename);
-        let mut fields = line.split_whitespace();
-        let offset = parse_i64(fields.next().unwrap_or(""), amb_filename);
-        let len = parse_i32(fields.next().unwrap_or(""), amb_filename);
-        let amb = fields
-            .next()
-            .unwrap_or_else(|| panic!("parse error reading {amb_filename}"))
-            .as_bytes()[0];
-        bns.ambs.push(bntamb1_t { offset, len, amb });
+        let mut fields = lines.next_line()?.split_ascii_whitespace();
+        let offset: i64 = parse(fields.next(), amb_filename)?;
+        let len: u32 = parse(fields.next(), amb_filename)?;
+        let amb: String = parse(fields.next(), amb_filename)?;
+        if offset < end || offset > l_pac || i64::from(len) > l_pac - offset {
+            return Err(invalid(amb_filename, "a hole is out of place"));
+        }
+        end = offset + i64::from(len);
+        bns.ambs.push(bntamb1_t {
+            offset,
+            len: i32::try_from(len).map_err(|_| invalid(amb_filename, "a hole is too long"))?,
+            amb: amb.as_bytes()[0],
+        });
     }
 
     // open .pac
-    bns.fp_pac = Some(
-        File::open(pac_filename)
-            .unwrap_or_else(|e| panic!("fail to open file '{pac_filename}' : {e}")),
-    );
-    bns
+    let pac = File::open(pac_filename)
+        .map_err(|e| Error::io(format!("fail to open file '{pac_filename}'"), e))?;
+    bns.fp_pac = Some(pac);
+    Ok(bns)
 }
 
 /// Restore a `bntseq_t` from `prefix.{ann,amb,pac}` and optional `prefix.alt`.
@@ -358,53 +326,31 @@ pub fn bns_restore_core(ann_filename: &str, amb_filename: &str, pac_filename: &s
 /// Wraps `bns_restore_core`; when `prefix.alt` exists, each contig
 /// whose name appears in the file is marked `is_alt = 1`.
 #[doc = "Original function: bns_restore:188"]
-pub fn bns_restore(prefix: &str) -> bntseq_t {
-    let ann_filename = format!("{prefix}.ann");
-    let amb_filename = format!("{prefix}.amb");
-    let pac_filename = format!("{prefix}.pac");
+pub fn bns_restore(prefix: &str) -> Result<bntseq_t> {
     let alt_filename = format!("{prefix}.alt");
-    let mut bns = bns_restore_core(&ann_filename, &amb_filename, &pac_filename);
+    let mut bns = bns_restore_core(
+        &format!("{prefix}.ann"),
+        &format!("{prefix}.amb"),
+        &format!("{prefix}.pac"),
+    )?;
     // read .alt file if present: mark contigs whose names appear there as ALT
     if Path::new(&alt_filename).is_file() {
-        let file = File::open(&alt_filename)
-            .unwrap_or_else(|e| panic!("fail to open file '{alt_filename}' : {e}"));
-        let mut names = HashMap::new();
-        for (i, ann) in bns.anns.iter().enumerate() {
-            names.insert(ann.name.clone(), i);
+        let text = std::fs::read(&alt_filename)
+            .map_err(|e| Error::io(format!("fail to open file '{alt_filename}'"), e))?;
+        let index: HashMap<_, _> = (bns.anns.iter().enumerate())
+            .map(|(i, ann)| (ann.name.as_bytes(), i))
+            .collect();
+        let alts: Vec<_> = text
+            .split(|&c| c == b'\n' || c == b'\r')
+            .filter(|line| !line.starts_with(b"@"))
+            .filter_map(|line| line.split(|&c| c == b'\t').next())
+            .filter_map(|name| index.get(name).copied())
+            .collect();
+        for i in alts {
+            bns.anns[i].is_alt = 1;
         }
-        let mut token = Vec::new();
-        let mut skip_rest_of_line = false;
-        let mut mark_token = |token: &[u8]| {
-            if token.is_empty() || token.starts_with(b"@") {
-                return;
-            }
-            let text = std::str::from_utf8(token)
-                .unwrap_or_else(|e| panic!("parse error reading {alt_filename}: {e}"));
-            if let Some(&idx) = names.get(text) {
-                bns.anns[idx].is_alt = 1;
-            }
-        };
-        for byte in BufReader::new(file).bytes() {
-            let byte = byte.unwrap_or_else(|e| panic!("Error reading {alt_filename} : {e}"));
-            if skip_rest_of_line {
-                if byte == b'\n' || byte == b'\r' {
-                    skip_rest_of_line = false;
-                }
-                continue;
-            }
-            if byte == b'\t' || byte == b'\n' || byte == b'\r' {
-                mark_token(&token);
-                token.clear();
-                if byte == b'\t' {
-                    skip_rest_of_line = true;
-                }
-            } else {
-                token.push(byte);
-            }
-        }
-        mark_token(&token);
     }
-    bns
+    Ok(bns)
 }
 
 /// Release the `.pac` file handle and clear annotation/ambiguity tables.
@@ -428,38 +374,50 @@ pub fn bns_destroy(bns: &mut bntseq_t) {
 /// from a shared LCG state (`rng_state`) that matches glibc
 /// `srand48(bns.seed) ; lrand48()` semantics in upstream.
 #[doc = "Original function: add1:249"]
-fn add1(
-    seq: &SequenceRecord,
+fn add1<R: BufRead>(
+    seq: &kseq_t<R>,
     bns: &mut bntseq_t,
     pac: &mut Vec<u8>,
     m_pac: &mut i64,
     rng_state: &mut u64,
-) {
-    let offset = bns
-        .anns
-        .last()
-        .map(|p| p.offset + i64::from(p.len))
-        .unwrap_or(0);
+) -> Result<()> {
+    let Ok(name) = std::str::from_utf8(seq.name.as_bytes()) else {
+        return Err(Error::InvalidReference(format!(
+            "the name of sequence `{}` is not valid UTF-8",
+            String::from_utf8_lossy(seq.name.as_bytes())
+        )));
+    };
+    if name.is_empty() {
+        // Upstream writes an index that it cannot read.
+        return Err(Error::InvalidReference("a sequence has no name".into()));
+    }
+    let offset = bns.l_pac;
     let ann_index = bns.anns.len();
     bns.anns.push(bntann1_t {
-        name: seq.name.clone(),
-        anno: seq.comment.clone().unwrap_or_else(|| "(null)".to_string()),
+        name: name.to_string(),
+        anno: if seq.comment.l > 0 {
+            String::from_utf8_lossy(seq.comment.as_bytes()).into_owned()
+        } else {
+            "(null)".to_string()
+        },
         gi: 0,
-        len: i32::try_from(seq.seq.len()).expect("sequence too long"),
+        len: 0,
         offset,
         n_ambs: 0,
         is_alt: 0,
     });
 
-    let mut lasts = 0_u8;
+    let mut lasts = None;
     // C++ bntseq.cpp:315 calls srand48(bns.seed) ONCE in bns_fasta2bntseq; lrand48() state is then
     // shared across all add1 calls (one per record). Caller initializes `rng_state` once and
     // threads it in here so the state persists across records.
-    for (i, &base) in seq.seq.iter().enumerate() {
+    // Upstream takes blanks for ambiguous bases, and then cannot read its own .amb file.
+    let bases = seq.seq.as_bytes().iter();
+    for &base in bases.filter(|c| !c.is_ascii_whitespace()) {
         let mut c = nt4(base);
         if c >= 4 {
             // N (ambiguous base)
-            if lasts == base {
+            if lasts == Some(base) {
                 // contiguous N — extend the current hole rather than opening a new one
                 if let Some(last) = bns.ambs.last_mut() {
                     last.len += 1;
@@ -467,14 +425,14 @@ fn add1(
             } else {
                 bns.ambs.push(bntamb1_t {
                     len: 1,
-                    offset: offset + i as i64,
+                    offset: bns.l_pac,
                     amb: base,
                 });
                 bns.anns[ann_index].n_ambs += 1;
                 bns.n_holes += 1;
             }
         }
-        lasts = base;
+        lasts = Some(base);
 
         // fill buffer: pack 2-bit base into the pac, replacing N with a random base.
         if c >= 4 {
@@ -487,14 +445,17 @@ fn add1(
         if bns.l_pac == *m_pac {
             // double the pac size
             *m_pac <<= 1;
-            let new_len = usize::try_from(*m_pac / 4).expect("pac resize overflow");
-            pac.resize(new_len, 0);
+            pac.resize((*m_pac / 4) as usize, 0);
         }
         set_pac(pac, bns.l_pac, c);
         bns.l_pac += 1;
     }
 
+    let ann = &mut bns.anns[ann_index];
+    ann.len = i32::try_from(bns.l_pac - offset)
+        .map_err(|_| Error::InvalidReference(format!("sequence `{}` is too long", ann.name)))?;
     bns.n_seqs += 1;
+    Ok(())
 }
 
 /// Convert a FASTA stream to packed `.pac` + `.ann` + `.amb` indices.
@@ -509,73 +470,59 @@ fn add1(
 /// * `prefix` - output filename prefix for `.pac`/`.ann`/`.amb`
 /// * `for_only` - if nonzero, skip the reverse-complement half
 #[doc = "Original function: bns_fasta2bntseq:298"]
-pub fn bns_fasta2bntseq<R: BufRead>(reader: R, prefix: &str, for_only: i32) -> i64 {
-    let (mut bns, mut pac) = pack_forward_reference(reader).expect("pack reference");
+pub fn bns_fasta2bntseq(reader: impl BufRead, prefix: &str, for_only: i32) -> Result<i64> {
+    let (mut bns, mut pac) = pack_forward_reference(reader)?;
     if for_only == 0 {
         // add the reverse complemented sequence after the forward strand
-        let m_pac = ((bns.l_pac * 2 + 3) / 4) * 4;
-        pac.resize(usize::try_from(m_pac / 4).expect("reverse pac resize"), 0);
-        let original_l_pac = bns.l_pac;
-        let mut l = original_l_pac - 1;
-        while l >= 0 {
+        let l_pac = bns.l_pac;
+        pac.resize(((l_pac * 2 + 3) / 4) as usize, 0);
+        for l in (0..l_pac).rev() {
             let base = get_pac(&pac, l);
             set_pac(&mut pac, bns.l_pac, 3 - base);
             bns.l_pac += 1;
-            if l == 0 {
-                break;
-            }
-            l -= 1;
         }
     }
 
-    let ret = bns.l_pac;
-    let pac_name = format!("{prefix}.pac");
     // finalize .pac file
-    {
-        let fp = File::create(&pac_name)
-            .unwrap_or_else(|e| panic!("fail to open file '{pac_name}' : {e}"));
-        let mut w = BufWriter::new(fp);
-        let bytes_to_write = usize::try_from(bns.l_pac >> 2).expect("pac write size")
-            + if (bns.l_pac & 3) == 0 { 0 } else { 1 };
-        w.write_all(&pac[..bytes_to_write]).expect("write pac");
+    write_file(&format!("{prefix}.pac"), |w| {
+        w.write_all(&pac[..((bns.l_pac + 3) / 4) as usize])?;
         // the following codes make the pac file size always (l_pac/4+1+1)
         if bns.l_pac % 4 == 0 {
-            w.write_all(&[0]).expect("write pac pad");
+            w.write_all(&[0])?;
         }
-        w.write_all(&[u8::try_from(bns.l_pac % 4).expect("tail byte")])
-            .expect("write pac tail");
-        // close .pac file
-        w.flush().expect("flush pac");
-    }
+        w.write_all(&[(bns.l_pac % 4) as u8])
+    })?;
 
-    bns_dump(&bns, prefix);
-    ret
+    bns_dump(&bns, prefix)?;
+    Ok(bns.l_pac)
 }
 
-pub(crate) fn pack_forward_reference(reader: impl BufRead) -> std::io::Result<(bntseq_t, Vec<u8>)> {
-    let records = read_sequence_records(reader)?;
-    if records
-        .iter()
-        .any(|record| record.seq.len() > i32::MAX as usize)
-    {
-        return Err(std::io::Error::other("reference contig is too long"));
-    }
+pub(crate) fn pack_forward_reference(reader: impl BufRead) -> Result<(bntseq_t, Vec<u8>)> {
     let mut bns = bntseq_t {
         // fixed seed for random generator (matches C++ bntseq.cpp:314)
         seed: 11,
         ..Default::default()
     };
     let mut m_pac = 0x10000_i64;
-    let mut pac = vec![0_u8; usize::try_from(m_pac / 4).expect("initial pac size")];
+    let mut pac = vec![0_u8; (m_pac / 4) as usize];
 
     // Mirror glibc srand48(bns.seed): X = ((seed & 0xFFFFFFFF) << 16) | 0x330e (48-bit state).
     // C++ bntseq.cpp:315 calls this once before the per-record add1 loop.
-    let mut rng_state: u64 = (((bns.seed as u32) as u64) << 16) | 0x330e_u64;
-    for record in &records {
-        add1(record, &mut bns, &mut pac, &mut m_pac, &mut rng_state);
+    let mut rng_state = (u64::from(bns.seed) << 16) | 0x330e;
+    let mut seq = kseq_t::from_reader("reference", reader);
+    // The reader does not know that these are not reads.
+    let not_reads = |e| match e {
+        Error::InvalidReads(what) => Error::InvalidReference(what),
+        e => e,
+    };
+    while kseq_read(&mut seq).map_err(not_reads)?.is_some() {
+        add1(&seq, &mut bns, &mut pac, &mut m_pac, &mut rng_state)?;
+    }
+    if bns.l_pac == 0 {
+        return Err(Error::InvalidReference("reference has no bases".into()));
     }
 
-    pac.resize(usize::try_from(bns.l_pac / 4 + 1).expect("pac length"), 0);
+    pac.resize((bns.l_pac / 4 + 1) as usize, 0);
     Ok((bns, pac))
 }
 
@@ -608,16 +555,14 @@ pub fn bwa_fa2pac(argv: &[String]) -> i32 {
     }
     let input = &positional[0];
     let prefix = positional.get(1).unwrap_or(input);
-    let reader: Box<dyn Read> = if input == "-" {
-        Box::new(std::io::stdin())
-    } else {
-        Box::new(File::open(input).unwrap_or_else(|e| panic!("fail to open file '{input}' : {e}")))
-    };
-    let reader = gzip_or_plain_reader_from_read(reader)
-        .unwrap_or_else(|e| panic!("fail to open file '{input}' : {e}"));
-    let reader = BufReader::new(reader);
-    let _ = bns_fasta2bntseq(reader, prefix, for_only);
-    0
+    let result = crate::input::open(input).and_then(|r| bns_fasta2bntseq(r, prefix, for_only));
+    match result {
+        Ok(_) => 0,
+        Err(err) => {
+            eprintln!("[E::bwa_fa2pac] {err}");
+            1
+        }
+    }
 }
 
 /// Look up the contig id (`rid`) bracketing a forward-strand position.
@@ -750,7 +695,12 @@ pub fn bns_get_seq_into(
     if beg < 0 {
         beg = 0;
     }
-    if beg >= l_pac || end <= l_pac {
+    // The decoding below relies on this.
+    assert!(
+        pac.len() as i64 >= (l_pac + 3) / 4,
+        "packed reference is too short"
+    );
+    if beg <= end && (beg >= l_pac || end <= l_pac) {
         *len = end - beg;
         out.clear();
         out.reserve((end - beg + 64) as usize);
@@ -785,7 +735,7 @@ fn decode_pac_forward_into(pac: &[u8], beg: i64, end: i64, out: &mut Vec<u8>) {
     }
     // Middle: read each byte once, emit 4 bases via extend_from_slice (single bounds check).
     while k + 4 <= end {
-        let byte = unsafe { *pac.get_unchecked((k >> 2) as usize) };
+        let byte = pac[(k >> 2) as usize];
         out.extend_from_slice(&[(byte >> 6) & 3, (byte >> 4) & 3, (byte >> 2) & 3, byte & 3]);
         k += 4;
     }
@@ -809,7 +759,7 @@ fn decode_pac_reverse_complement_into(pac: &[u8], beg: i64, end: i64, out: &mut 
     }
     // Middle: read each byte once, emit 4 complemented bases in reverse via extend_from_slice.
     while k - 3 >= beg {
-        let byte = unsafe { *pac.get_unchecked((k >> 2) as usize) };
+        let byte = pac[(k >> 2) as usize];
         // For this byte, k corresponds to offset 3 (lowest 2 bits), then offsets 2, 1, 0.
         out.extend_from_slice(&[
             3 - (byte & 3),
@@ -896,10 +846,12 @@ mod tests {
 
     use super::{
         add1, bns_cnt_ambi, bns_destroy, bns_dump, bns_fasta2bntseq, bns_fetch_seq, bns_get_seq,
-        bns_intv2rid, bns_pos2rid, bns_restore, bns_restore_core, bwa_fa2pac, nt4, parse_fasta,
-        SequenceRecord,
+        bns_intv2rid, bns_pos2rid, bns_restore, bns_restore_core, bwa_fa2pac, nt4,
+        pack_forward_reference,
     };
     use crate::bwa_mem2::bntseq::{bntamb1_t, bntann1_t, bntseq_t};
+    use crate::bwa_mem2::kseq::{kseq_read, kseq_t};
+    use crate::error::Error;
 
     fn temp_prefix(name: &str) -> PathBuf {
         let mut dir = std::env::temp_dir();
@@ -948,35 +900,25 @@ mod tests {
     }
 
     #[test]
-    fn fasta_parser_preserves_name_comment_and_sequence() {
-        let records = parse_fasta(BufReader::new(
-            &b">chr1  comment one \nAC \nTG\n>chr2\nNN\n"[..],
+    fn reference_records_follow_kseq() {
+        let pack = |fasta: &[u8]| pack_forward_reference(fasta).unwrap();
+        let (bns, _) = pack(b">chr1  comment one \nAC \nTG\n>chr2\nNN\n");
+        assert_eq!(bns.n_seqs, 2);
+        assert_eq!(bns.anns[0].name, "chr1");
+        assert_eq!(bns.anns[0].anno, " comment one ");
+        // Blanks are not bases. Upstream stores them as N.
+        assert_eq!(bns.anns[0].len, 4);
+        assert_eq!((bns.anns[1].name.as_str(), bns.anns[1].len), ("chr2", 2));
+        assert_eq!((bns.ambs[0].offset, bns.ambs[0].len), (4, 2));
+
+        let (bns, pac) = pack(b"@read0 note\nACGT\n+\nIIII\n");
+        assert_eq!((bns.anns[0].name.as_str(), bns.l_pac), ("read0", 4));
+        assert_eq!(pac[0], 0b00_01_10_11);
+
+        assert!(matches!(
+            pack_forward_reference(&b">empty\n"[..]),
+            Err(Error::InvalidReference(_))
         ));
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0].name, "chr1");
-        assert_eq!(records[0].comment.as_deref(), Some(" comment one "));
-        assert_eq!(records[0].seq, b"AC TG");
-        assert_eq!(records[1].name, "chr2");
-        assert_eq!(records[1].comment, None);
-    }
-
-    #[test]
-    fn sequence_parser_accepts_fastq_like_kseq() {
-        let records = parse_fasta(BufReader::new(&b"@read0 note\nACGT\n+\nIIII\n"[..]));
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].name, "read0");
-        assert_eq!(records[0].comment.as_deref(), Some("note"));
-        assert_eq!(records[0].seq, b"ACGT");
-    }
-
-    #[test]
-    fn fasta_parser_keeps_at_prefixed_sequence_lines() {
-        let records = parse_fasta(BufReader::new(&b">chr1\nAC\n@ambiguous\n>chr2\nGT\n"[..]));
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0].name, "chr1");
-        assert_eq!(records[0].seq, b"AC@ambiguous");
-        assert_eq!(records[1].name, "chr2");
-        assert_eq!(records[1].seq, b"GT");
     }
 
     #[test]
@@ -1012,7 +954,8 @@ mod tests {
             prefix.with_extension("ann").to_str().expect("utf8"),
             prefix.with_extension("amb").to_str().expect("utf8"),
             prefix.with_extension("pac").to_str().expect("utf8"),
-        );
+        )
+        .unwrap();
 
         assert_eq!(bns.l_pac, 12);
         assert_eq!(bns.n_seqs, 2);
@@ -1023,6 +966,30 @@ mod tests {
         assert_eq!(bns.ambs.len(), 1);
         assert!(bns.fp_pac.is_some());
         fs::remove_dir_all(prefix.parent().expect("temp dir")).expect("cleanup");
+    }
+
+    #[test]
+    fn text_that_is_not_fasta_is_an_invalid_reference() {
+        let err = pack_forward_reference(b"no sequences\n".as_slice()).unwrap_err();
+        assert!(matches!(err, Error::InvalidReference(_)), "{err}");
+    }
+
+    #[test]
+    fn bns_restore_core_refuses_names_that_are_not_utf8() {
+        let prefix = temp_prefix("restore_latin1");
+        let paths = ["ann", "amb", "pac"].map(|ext| prefix.with_extension(ext));
+        let restore = |ann: &[u8]| {
+            fs::write(&paths[0], ann).unwrap();
+            let [ann, amb, pac] = paths.each_ref().map(|p| p.to_str().unwrap());
+            bns_restore_core(ann, amb, pac)
+        };
+        fs::write(&paths[1], "4 1 0\n").unwrap();
+        fs::write(&paths[2], [27, 0]).unwrap();
+        let bns = restore(b"4 1 11\n0 x caf\xe9\n0 4 0\n").unwrap();
+        assert_eq!(bns.anns[0].anno, "caf\u{fffd}");
+        let err = restore(b"4 1 11\n0 x\xe9 (null)\n0 4 0\n").unwrap_err();
+        assert!(matches!(err, Error::InvalidIndex(_)), "{err}");
+        fs::remove_dir_all(prefix.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1038,7 +1005,7 @@ mod tests {
         pac.write_all(&[1, 2, 3, 4]).expect("pac bytes");
         fs::write(prefix.with_extension("alt"), "@header\nchr2\tfoo\n").expect("write alt");
 
-        let bns = bns_restore(prefix.to_str().expect("utf8"));
+        let bns = bns_restore(prefix.to_str().expect("utf8")).unwrap();
         assert_eq!(bns.anns[0].is_alt, 0);
         assert_eq!(bns.anns[1].is_alt, 1);
         fs::remove_dir_all(prefix.parent().expect("temp dir")).expect("cleanup");
@@ -1057,7 +1024,7 @@ mod tests {
         pac.write_all(&[1, 2, 3, 4]).expect("pac bytes");
         fs::write(prefix.with_extension("alt"), "chr2 comment\nchr1").expect("write alt");
 
-        let bns = bns_restore(prefix.to_str().expect("utf8"));
+        let bns = bns_restore(prefix.to_str().expect("utf8")).unwrap();
         assert_eq!(bns.anns[0].is_alt, 1);
         assert_eq!(bns.anns[1].is_alt, 0);
         fs::remove_dir_all(prefix.parent().expect("temp dir")).expect("cleanup");
@@ -1076,7 +1043,7 @@ mod tests {
         pac.write_all(&[1, 2, 3, 4]).expect("pac bytes");
         fs::write(prefix.with_extension("alt"), "@HD\tchr1\nchr1\tchr2\n").expect("write alt");
 
-        let bns = bns_restore(prefix.to_str().expect("utf8"));
+        let bns = bns_restore(prefix.to_str().expect("utf8")).unwrap();
         assert_eq!(bns.anns[0].is_alt, 1);
         assert_eq!(bns.anns[1].is_alt, 0);
         fs::remove_dir_all(prefix.parent().expect("temp dir")).expect("cleanup");
@@ -1097,13 +1064,14 @@ mod tests {
         };
         let mut pac = vec![0_u8; 8];
         let mut m_pac = 32_i64;
-        let rec = SequenceRecord {
-            name: "chr1".into(),
-            comment: Some("comment".into()),
-            seq: b"ACNN".to_vec(),
-        };
+        let mut rec = kseq_t::from_text(
+            ">chr1 comment
+ACNN
+",
+        );
+        kseq_read(&mut rec).unwrap();
         let mut rng_state: u64 = (((bns.seed as u32) as u64) << 16) | 0x330e_u64;
-        add1(&rec, &mut bns, &mut pac, &mut m_pac, &mut rng_state);
+        add1(&rec, &mut bns, &mut pac, &mut m_pac, &mut rng_state).unwrap();
         assert_eq!(bns.n_seqs, 1);
         assert_eq!(bns.anns[0].name, "chr1");
         assert_eq!(bns.anns[0].anno, "comment");
@@ -1152,12 +1120,13 @@ mod tests {
             }],
             fp_pac: Some(File::open(&pac_path).expect("open pac")),
         };
-        bns_dump(&bns, prefix.to_str().expect("utf8"));
+        bns_dump(&bns, prefix.to_str().expect("utf8")).unwrap();
         let restored = bns_restore_core(
             prefix.with_extension("ann").to_str().expect("utf8"),
             prefix.with_extension("amb").to_str().expect("utf8"),
             prefix.with_extension("pac").to_str().expect("utf8"),
-        );
+        )
+        .unwrap();
         assert_eq!(restored.l_pac, 12);
         assert_eq!(restored.anns[0].anno, "comment one");
         assert_eq!(restored.anns[1].anno, "");
@@ -1173,14 +1142,16 @@ mod tests {
             BufReader::new(&fasta[..]),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
         assert_eq!(l_pac, 6);
         assert!(prefix.with_extension("pac").is_file());
         let restored = bns_restore_core(
             prefix.with_extension("ann").to_str().expect("utf8"),
             prefix.with_extension("amb").to_str().expect("utf8"),
             prefix.with_extension("pac").to_str().expect("utf8"),
-        );
+        )
+        .unwrap();
         assert_eq!(restored.n_seqs, 2);
         assert_eq!(restored.anns[0].name, "chr1");
         assert_eq!(restored.anns[1].n_ambs, 1);
@@ -1322,5 +1293,16 @@ mod tests {
         assert_eq!(rid, 1);
         assert_eq!((beg, end), (4, 7));
         assert_eq!(seq, vec![1, 0, 3]);
+    }
+
+    #[test]
+    fn holes_do_not_reach_into_the_next_sequence() {
+        let (bns, _) = pack_forward_reference(&b">a\nACNNN\n>b\nXACG\n>c\nNNA\n"[..]).unwrap();
+        let holes: Vec<_> = bns.ambs.iter().map(|h| (h.offset, h.len, h.amb)).collect();
+        assert_eq!(holes, [(2, 3, b'N'), (5, 1, b'X'), (9, 2, b'N')]);
+        assert_eq!(
+            bns.anns.iter().map(|a| a.n_ambs).collect::<Vec<_>>(),
+            [1, 1, 1]
+        );
     }
 }

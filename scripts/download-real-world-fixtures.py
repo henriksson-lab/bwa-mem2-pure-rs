@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import contextlib
 import gzip
 import hashlib
 import json
@@ -21,6 +22,12 @@ PAIR_FILES = [
     "SRR2584863_2.trim.sub.fastq",
 ]
 MISEQ_2X250_RUN = "SRR13321180"
+SHA256 = {
+    "ecoli_rel606.fasta.gz": "070a03fc2e2813853d5327608ee3ebcb4b0b2fe7faa239169921b3362b24adfa",
+    "trimmed_fastq_small.tar.gz": "0b5ac76b6dd9b6a930fdae90b4e8397fae01a368d1503a6f477b5e6971b89d3d",
+    "SRR2584863_1.trim.sub.fastq": "242282451273246c6b01cf97b9689d8fd90e4aac6c4cf53d87ebe2f01303b452",
+    "SRR2584863_2.trim.sub.fastq": "df1eebd154c22e50f6117f15131d479a4f3cd73d0fa5e43ef73a2dce516b2e86",
+}
 
 
 def sha256(path: Path) -> str:
@@ -31,13 +38,30 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+@contextlib.contextmanager
+def complete_file(dest: Path):
+    """Write to a temporary name first, so that an interrupted run leaves no partial `dest`."""
+    part = dest.with_name(dest.name + ".part")
+    try:
+        with part.open("wb") as out:
+            yield out
+        part.replace(dest)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def check_sha256(path: Path) -> None:
+    expected = SHA256.get(path.name)
+    if expected is not None and sha256(path) != expected:
+        raise RuntimeError(f"wrong checksum, delete the file and try again: {path}")
+
+
 def download(url: str, dest: Path) -> None:
-    with urllib.request.urlopen(url) as response, dest.open("wb") as out:
-        while True:
-            chunk = response.read(1024 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
+    with urllib.request.urlopen(url) as response, complete_file(dest) as out:
+        expected = response.headers.get("Content-Length")
+        shutil.copyfileobj(response, out, 1024 * 1024)
+        if expected is not None and out.tell() != int(expected):
+            raise EOFError(f"truncated download of {url}")
 
 
 def ena_read_run(run_accession: str) -> dict:
@@ -72,9 +96,9 @@ def ena_read_run(run_accession: str) -> dict:
 
 def stream_fastq_subset_gz(url: str, dest: Path, read_limit: int) -> None:
     records = 0
-    with urllib.request.urlopen(url) as response, gzip.GzipFile(fileobj=response) as gz, dest.open(
-        "wb"
-    ) as out:
+    with urllib.request.urlopen(url) as response, gzip.GzipFile(
+        fileobj=response
+    ) as gz, complete_file(dest) as out:
         while records < read_limit:
             record = [gz.readline() for _ in range(4)]
             if not record[0]:
@@ -84,8 +108,8 @@ def stream_fastq_subset_gz(url: str, dest: Path, read_limit: int) -> None:
             for line in record:
                 out.write(line)
             records += 1
-    if records == 0:
-        raise RuntimeError(f"downloaded no FASTQ records from {url}")
+        if records == 0:
+            raise RuntimeError(f"downloaded no FASTQ records from {url}")
 
 
 def download_tutorial_fixture(root: Path) -> Path:
@@ -98,6 +122,7 @@ def download_tutorial_fixture(root: Path) -> Path:
     if not ref_path.exists():
         print(f"downloading {ref_path.name} from {REFERENCE_URL}", file=sys.stderr)
         download(REFERENCE_URL, ref_path)
+    check_sha256(ref_path)
     manifest[ref_path.name] = {
         "url": REFERENCE_URL,
         "size": ref_path.stat().st_size,
@@ -108,6 +133,7 @@ def download_tutorial_fixture(root: Path) -> Path:
     if not tar_path.exists():
         print(f"downloading {tar_path.name} from {SUBSET_TAR_URL}", file=sys.stderr)
         download(SUBSET_TAR_URL, tar_path)
+    check_sha256(tar_path)
 
     with tarfile.open(tar_path, "r:gz") as tf:
         members = {Path(member.name).name: member for member in tf.getmembers()}
@@ -118,14 +144,9 @@ def download_tutorial_fixture(root: Path) -> Path:
                 if member is None:
                     raise FileNotFoundError(f"{pair_name} not found in {tar_path}")
                 print(f"extracting {pair_name} from {tar_path.name}", file=sys.stderr)
-                with tf.extractfile(member) as src, pair_path.open("wb") as dst:
-                    if src is None:
-                        raise FileNotFoundError(f"unable to extract {pair_name} from {tar_path}")
-                    while True:
-                        chunk = src.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        dst.write(chunk)
+                with tf.extractfile(member) as src, complete_file(pair_path) as dst:
+                    shutil.copyfileobj(src, dst, 1024 * 1024)
+            check_sha256(pair_path)
             manifest[pair_name] = {
                 "url": SUBSET_TAR_URL,
                 "size": pair_path.stat().st_size,
@@ -150,7 +171,8 @@ def download_miseq_2x250_fixture(root: Path, read_limit: int) -> Path:
     ref_src = tutorial_dir / "ecoli_rel606.fasta.gz"
     ref_path = out_dir / "ecoli_rel606.fasta.gz"
     if not ref_path.exists():
-        shutil.copyfile(ref_src, ref_path)
+        with complete_file(ref_path) as out:
+            out.write(ref_src.read_bytes())
 
     metadata = ena_read_run(MISEQ_2X250_RUN)
     fastq_urls = [f"https://{url}" for url in metadata["fastq_ftp"].split(";") if url]

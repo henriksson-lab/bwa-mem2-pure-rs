@@ -7,11 +7,14 @@
 
 //! Port of `bwa-mem2/src/fmi_search.h` + `bwa-mem2/src/fmi_search.cpp`.
 
+use crate::bwa_mem2::bntseq::write_file;
 use crate::bwa_mem2::bwa::bseq1_t;
 use crate::bwa_mem2::read_index_ele::{indexEle, BWA_IDX_ALL};
 use crate::bwa_mem2::sais::sais_suffixes_i64_upstream_port_mapped;
+use crate::error::{try_filled_vec, try_vec, Error, Result};
+use crate::simd::with_popcnt;
 use std::fs::File;
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 
@@ -59,8 +62,11 @@ const CP_SHIFT: usize = 6;
 const CP_MASK: usize = 63;
 const SA_COMPX: usize = 3;
 const SA_COMPX_MASK: usize = 0x7;
+/// Suffix array entries have 40 bits.
+const MAX_REFERENCE_SEQ_LEN: i64 = 0x7f_ffff_ffff;
 
-#[repr(C)]
+/// One block per cache line, as upstream arranges with `_mm_malloc(.., 64)`.
+#[repr(C, align(64))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CP_OCC {
     pub cp_count: [i64; 4],
@@ -80,22 +86,24 @@ pub struct FMI_search {
     pub one_hot_mask_array: Vec<u64>,
 }
 
-fn read_i64<R: Read>(reader: &mut R) -> i64 {
+fn read_i64<R: Read>(reader: &mut R) -> io::Result<i64> {
     let mut buf = [0_u8; 8];
-    reader.read_exact(&mut buf).expect("read i64");
-    i64::from_le_bytes(buf)
+    reader.read_exact(&mut buf)?;
+    Ok(i64::from_le_bytes(buf))
 }
 
-fn read_u64<R: Read>(reader: &mut R) -> u64 {
+#[cfg(not(target_endian = "little"))]
+fn read_u64<R: Read>(reader: &mut R) -> io::Result<u64> {
     let mut buf = [0_u8; 8];
-    reader.read_exact(&mut buf).expect("read u64");
-    u64::from_le_bytes(buf)
+    reader.read_exact(&mut buf)?;
+    Ok(u64::from_le_bytes(buf))
 }
 
-fn read_u32<R: Read>(reader: &mut R) -> u32 {
+#[cfg(not(target_endian = "little"))]
+fn read_u32<R: Read>(reader: &mut R) -> io::Result<u32> {
     let mut buf = [0_u8; 4];
-    reader.read_exact(&mut buf).expect("read u32");
-    u32::from_le_bytes(buf)
+    reader.read_exact(&mut buf)?;
+    Ok(u32::from_le_bytes(buf))
 }
 
 /// Types that can be populated by copying arbitrary index-file bytes directly
@@ -112,11 +120,11 @@ unsafe impl RawIndexValue for u32 {}
 unsafe impl RawIndexValue for CP_OCC {}
 
 #[cfg(unix)]
-fn read_raw_vec<T: RawIndexValue>(file: &mut File, len: usize, label: &str) -> Vec<T> {
+fn read_raw_vec<T: RawIndexValue>(file: &mut File, len: usize) -> io::Result<Vec<T>> {
     let byte_len = len
         .checked_mul(std::mem::size_of::<T>())
-        .unwrap_or_else(|| panic!("{label} byte length overflow"));
-    let mut storage: Vec<std::mem::MaybeUninit<T>> = Vec::with_capacity(len);
+        .ok_or(io::ErrorKind::OutOfMemory)?;
+    let mut storage: Vec<std::mem::MaybeUninit<T>> = try_vec(len)?;
     unsafe {
         // SAFETY: MaybeUninit<T> may be uninitialized. The loop below fills all
         // `byte_len` bytes before the allocation is converted into Vec<T>.
@@ -138,16 +146,16 @@ fn read_raw_vec<T: RawIndexValue>(file: &mut File, len: usize, label: &str) -> V
             )
         };
         if read == 0 {
-            panic!("unexpected EOF while reading {label}");
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
         if read < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            panic!("failed to read {label}: {err}");
+            return Err(err);
         }
-        filled += usize::try_from(read).expect("read byte count");
+        filled += read as usize;
     }
 
     let ptr = storage.as_mut_ptr().cast::<T>();
@@ -156,13 +164,13 @@ fn read_raw_vec<T: RawIndexValue>(file: &mut File, len: usize, label: &str) -> V
     unsafe {
         // SAFETY: every byte of every element was initialized above, and
         // RawIndexValue guarantees that all resulting bit patterns are valid.
-        Vec::from_raw_parts(ptr, len, capacity)
+        Ok(Vec::from_raw_parts(ptr, len, capacity))
     }
 }
 
 #[cfg(not(unix))]
-fn read_raw_vec<T: RawIndexValue>(file: &mut File, len: usize, label: &str) -> Vec<T> {
-    let mut values = vec![T::default(); len];
+fn read_raw_vec<T: RawIndexValue>(file: &mut File, len: usize) -> io::Result<Vec<T>> {
+    let mut values = try_filled_vec(T::default(), len)?;
     let bytes = unsafe {
         // SAFETY: the allocation is initialized and RawIndexValue guarantees
         // arbitrary bytes represent valid values.
@@ -171,91 +179,86 @@ fn read_raw_vec<T: RawIndexValue>(file: &mut File, len: usize, label: &str) -> V
             std::mem::size_of_val(values.as_slice()),
         )
     };
-    file.read_exact(bytes)
-        .unwrap_or_else(|err| panic!("failed to read {label}: {err}"));
-    values
+    file.read_exact(bytes)?;
+    Ok(values)
 }
 
-fn read_i8_vec(file: &mut File, len: usize) -> Vec<i8> {
-    read_raw_vec(file, len, "sa_ms_byte")
+fn read_i8_vec(file: &mut File, len: usize) -> io::Result<Vec<i8>> {
+    read_raw_vec(file, len)
 }
 
 #[cfg(target_endian = "little")]
-fn read_u32_vec_le(file: &mut File, len: usize) -> Vec<u32> {
-    read_raw_vec(file, len, "sa_ls_word")
+fn read_u32_vec_le(file: &mut File, len: usize) -> io::Result<Vec<u32>> {
+    read_raw_vec(file, len)
 }
 
 #[cfg(not(target_endian = "little"))]
-fn read_u32_vec_le(file: &mut File, len: usize) -> Vec<u32> {
+fn read_u32_vec_le(file: &mut File, len: usize) -> io::Result<Vec<u32>> {
     (0..len).map(|_| read_u32(file)).collect()
 }
 
 #[cfg(target_endian = "little")]
-fn read_cp_occ_vec_le(file: &mut File, len: usize) -> Vec<CP_OCC> {
+fn read_cp_occ_vec_le(file: &mut File, len: usize) -> io::Result<Vec<CP_OCC>> {
     assert_eq!(std::mem::size_of::<CP_OCC>(), 64);
-    read_raw_vec(file, len, "cp_occ")
+    read_raw_vec(file, len)
 }
 
 #[cfg(not(target_endian = "little"))]
-fn read_cp_occ_vec_le(file: &mut File, len: usize) -> Vec<CP_OCC> {
+fn read_cp_occ_vec_le(file: &mut File, len: usize) -> io::Result<Vec<CP_OCC>> {
     let mut values = Vec::with_capacity(len);
     for _ in 0..len {
         let mut cp = CP_OCC::default();
         for value in &mut cp.cp_count {
-            *value = read_i64(file);
+            *value = read_i64(file)?;
         }
         for value in &mut cp.one_hot_bwt_str {
-            *value = read_u64(file);
+            *value = read_u64(file)?;
         }
         values.push(cp);
     }
-    values
+    Ok(values)
 }
 
-fn write_i8_slice<W: Write>(writer: &mut W, values: &[i8]) {
+fn write_i8_slice<W: Write>(writer: &mut W, values: &[i8]) -> io::Result<()> {
     let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len()) };
-    writer.write_all(bytes).expect("write i8 slice");
+    writer.write_all(bytes)
 }
 
 #[cfg(target_endian = "little")]
-fn write_u32_slice_le<W: Write>(writer: &mut W, values: &[u32]) {
+fn write_u32_slice_le<W: Write>(writer: &mut W, values: &[u32]) -> io::Result<()> {
     let bytes = unsafe {
         std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
     };
-    writer.write_all(bytes).expect("write u32 slice");
+    writer.write_all(bytes)
 }
 
 #[cfg(not(target_endian = "little"))]
-fn write_u32_slice_le<W: Write>(writer: &mut W, values: &[u32]) {
+fn write_u32_slice_le<W: Write>(writer: &mut W, values: &[u32]) -> io::Result<()> {
     for value in values {
-        writer
-            .write_all(&value.to_le_bytes())
-            .expect("write u32 slice");
+        writer.write_all(&value.to_le_bytes())?;
     }
+    Ok(())
 }
 
 #[cfg(target_endian = "little")]
-fn write_cp_occ_slice_le<W: Write>(writer: &mut W, values: &[CP_OCC]) {
+fn write_cp_occ_slice_le<W: Write>(writer: &mut W, values: &[CP_OCC]) -> io::Result<()> {
     let bytes = unsafe {
         std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
     };
-    writer.write_all(bytes).expect("write cp_occ slice");
+    writer.write_all(bytes)
 }
 
 #[cfg(not(target_endian = "little"))]
-fn write_cp_occ_slice_le<W: Write>(writer: &mut W, values: &[CP_OCC]) {
+fn write_cp_occ_slice_le<W: Write>(writer: &mut W, values: &[CP_OCC]) -> io::Result<()> {
     for cpo in values {
         for value in cpo.cp_count {
-            writer
-                .write_all(&value.to_le_bytes())
-                .expect("write cp_count");
+            writer.write_all(&value.to_le_bytes())?;
         }
         for value in cpo.one_hot_bwt_str {
-            writer
-                .write_all(&value.to_le_bytes())
-                .expect("write one_hot");
+            writer.write_all(&value.to_le_bytes())?;
         }
     }
+    Ok(())
 }
 
 #[inline(always)]
@@ -263,12 +266,25 @@ fn countbits_64(x: u64) -> i32 {
     x.count_ones() as i32
 }
 
-#[inline]
+/// Ask for the cache line holding `data[idx]`. Only a hint, so any index is fine.
+#[inline(always)]
+fn prefetch<T>(data: &[T], idx: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        // SAFETY: prefetching never faults, and `wrapping_add` may leave the allocation.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(data.as_ptr().wrapping_add(idx).cast()) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (data, idx);
+}
+
+#[inline(always)]
 fn decode_bwt_base(cp_occ: &[CP_OCC], sp: i64) -> u8 {
     let occ_id = (sp >> CP_SHIFT) as usize;
     let y = CP_BLOCK_SIZE - ((sp & CP_MASK as i64) as usize) - 1;
     debug_assert!(occ_id < cp_occ.len());
-    let one_hot_bwt_str = unsafe { &cp_occ.get_unchecked(occ_id).one_hot_bwt_str };
+    let one_hot_bwt_str = &cp_occ[occ_id].one_hot_bwt_str;
     // Branchless: pack the y-th bit of each lane into a 4-bit nibble, then trailing_zeros gives
     // the base index (0..3). Sentinel value 4 when no lane bit is set. Avoids the chain of 4
     // mispredict-prone branches in the if/else-if version.
@@ -292,11 +308,11 @@ fn occ(cp_occ: &[CP_OCC], one_hot_mask_array: &[u64], sp: i64, b: u8) -> i64 {
     let occ_id_sp = (sp >> CP_SHIFT) as usize;
     let y_sp = (sp & CP_MASK as i64) as usize;
     let b_us = usize::from(b);
-    unsafe {
-        let entry = cp_occ.get_unchecked(occ_id_sp);
-        let mut occ_sp = *entry.cp_count.get_unchecked(b_us);
-        let one_hot_bwt_str_c_sp = *entry.one_hot_bwt_str.get_unchecked(b_us);
-        let match_mask_sp = one_hot_bwt_str_c_sp & *one_hot_mask_array.get_unchecked(y_sp);
+    {
+        let entry = &cp_occ[occ_id_sp];
+        let mut occ_sp = entry.cp_count[b_us];
+        let one_hot_bwt_str_c_sp = entry.one_hot_bwt_str[b_us];
+        let match_mask_sp = one_hot_bwt_str_c_sp & one_hot_mask_array[y_sp];
         occ_sp += i64::from(countbits_64(match_mask_sp));
         occ_sp
     }
@@ -325,12 +341,18 @@ pub fn compare_smem_ord(a: &SMEM, b: &SMEM) -> std::cmp::Ordering {
         .then_with(|| b.n.cmp(&a.n))
 }
 
-fn append_bidirectional_reference(pac: &[u8], len: usize, reference: &mut String) {
+/// Both strands of the packed reference as letters.
+fn bidirectional_reference(pac: &[u8], len: usize) -> Result<String> {
     const BASES: [char; 4] = ['A', 'C', 'G', 'T'];
     let decode = |i: usize| usize::from((pac[i >> 2] >> ((3 - (i & 3)) << 1)) & 3);
-    reference.reserve(len * 2);
+    let mut reference = String::new();
+    reference
+        .try_reserve_exact(len * 2)
+        .map_err(|_| io::ErrorKind::OutOfMemory.into())
+        .map_err(|e| Error::io("failed to unpack the reference", e))?;
     reference.extend((0..len).map(|i| BASES[decode(i)]));
     reference.extend((0..len).rev().map(|i| BASES[3 - decode(i)]));
+    Ok(reference)
 }
 
 impl FMI_search {
@@ -363,169 +385,62 @@ impl FMI_search {
         self.base.dtor();
     }
 
-    /// Return the unpacked length of the reference encoded in `fn_pac`.
+    /// Return the unpacked length of the reference encoded in `pac`.
     ///
     /// The `.pac` file stores 2-bit-packed bases; the final byte records the
     /// trailing-base count (0..3) so that the unpacked length is
-    /// `(file_size - 1) * 4 + tail_byte`.
-    ///
-    /// # Arguments
-    /// * `fn_pac` - path to the `.pac` file.
+    /// `(file_size - 1) * 4 + tail_byte`, where the last byte is not counted.
     #[doc = "Original function: FMI_search::pac_seq_len:70"]
-    pub fn pac_seq_len(&self, fn_pac: &str) -> i64 {
-        let mut fp =
-            File::open(fn_pac).unwrap_or_else(|e| panic!("fail to open file '{fn_pac}' : {e}"));
-        fp.seek(SeekFrom::End(-1)).expect("seek pac tail");
-        let pac_len = fp.stream_position().expect("ftell pac") as i64;
-        let mut c = [0_u8; 1];
-        fp.read_exact(&mut c).expect("read pac tail");
-        (pac_len - 1) * 4 + i64::from(c[0])
+    fn pac_seq_len(pac: &[u8]) -> Option<usize> {
+        let (&tail, packed) = pac.split_last()?;
+        (packed.len().checked_sub(1)?.checked_mul(4)?).checked_add(usize::from(tail))
     }
 
-    /// Decode the 2-bit-packed reference at `fn_pac` and append its forward
-    /// strand followed by the reverse-complement strand to `reference_seq`.
+    /// Decode the 2-bit-packed reference at `fn_pac` into its forward
+    /// strand followed by the reverse-complement strand.
     ///
     /// Used by index construction to materialise the concatenated
     /// forward+reverse reference that the suffix-array builder consumes.
-    ///
-    /// # Arguments
-    /// * `fn_pac` - path to the `.pac` file.
-    /// * `reference_seq` - destination string; the function appends ASCII
-    ///   bases (`A`/`C`/`G`/`T`) to it without clearing existing contents.
     #[doc = "Original function: FMI_search::pac2nt:83"]
-    pub fn pac2nt(&self, fn_pac: &str, reference_seq: &mut String) {
-        let seq_len = self.pac_seq_len(fn_pac);
-        assert!(seq_len > 0);
-        let mut fp =
-            File::open(fn_pac).unwrap_or_else(|e| panic!("fail to open file '{fn_pac}' : {e}"));
-        let pac_size = (seq_len >> 2) + if (seq_len & 3) == 0 { 0 } else { 1 };
-        let mut buf = vec![0_u8; usize::try_from(pac_size).expect("pac size")];
-        fp.read_exact(&mut buf).expect("read pac");
-
-        append_bidirectional_reference(
-            &buf,
-            usize::try_from(seq_len).expect("seq len"),
-            reference_seq,
-        );
+    pub fn pac2nt(fn_pac: &str) -> Result<String> {
+        let pac = std::fs::read(fn_pac)
+            .map_err(|e| Error::io(format!("fail to open file '{fn_pac}'"), e))?;
+        let seq_len = Self::pac_seq_len(&pac)
+            .filter(|len| len.div_ceil(4) < pac.len())
+            .ok_or_else(|| Error::InvalidIndex(format!("'{fn_pac}' is damaged")))?;
+        Self::check_reference_len(seq_len)?;
+        bidirectional_reference(&pac, seq_len)
     }
 
-    /// Write the checkpointed FM-index (`<ref>.bwt.2bit.64`) from an
-    /// already-computed `i64` suffix array.
+    fn check_reference_len(len: usize) -> Result<()> {
+        if len == 0 {
+            return Err(Error::InvalidReference("reference has no bases".into()));
+        }
+        if len as u64 > (MAX_REFERENCE_SEQ_LEN as u64 - 1) / 2 || len.checked_mul(2).is_none() {
+            return Err(Error::InvalidReference("reference is too long".into()));
+        }
+        Ok(())
+    }
+
+    /// Build the checkpointed FM-index from the suffix array of `binary_seq`.
     ///
     /// Materialises the BWT, builds the per-`CP_BLOCK_SIZE` checkpointed
-    /// occurrence table, downsamples the suffix array by `SA_COMPX`, and
-    /// updates `self` with the same in-memory copies for subsequent queries.
+    /// occurrence table and downsamples the suffix array by `SA_COMPX`.
     ///
     /// # Arguments
-    /// * `ref_file_name` - index prefix; the output is `<ref_file_name>.bwt.2bit.64`.
     /// * `binary_seq` - reference encoded as 0..3 base codes.
     /// * `ref_seq_len` - length of `binary_seq` excluding the appended `$` sentinel.
-    /// * `sa_bwt` - suffix array of length `ref_seq_len + 1`.
+    /// * `suffixes` - suffix array without the entry of the sentinel.
     /// * `count` - cumulative base counts (size 5) used to derive `self.count`.
-    ///
-    /// # Returns
-    /// Always `0` on success; matches the C++ `int` return convention.
     #[doc = "Original function: FMI_search::build_fm_index:144"]
-    pub fn build_fm_index(
-        &mut self,
-        ref_file_name: &str,
-        binary_seq: &[u8],
-        ref_seq_len: i64,
-        sa_bwt: &[i64],
-        count: &[i64; 5],
-    ) -> i32 {
-        let outname = format!("{ref_file_name}{CP_FILENAME_SUFFIX}");
-        let mut outstream = BufWriter::with_capacity(
-            1 << 20,
-            File::create(&outname)
-                .unwrap_or_else(|e| panic!("fail to open file '{outname}' : {e}")),
-        );
-
-        let ref_seq_len_with_sentinel = ref_seq_len + 1;
-        outstream
-            .write_all(&ref_seq_len_with_sentinel.to_le_bytes())
-            .expect("write ref len");
-        for value in count {
-            outstream
-                .write_all(&value.to_le_bytes())
-                .expect("write count");
-        }
-
-        let ref_seq_len_aligned =
-            (((usize::try_from(ref_seq_len_with_sentinel).expect("len") + CP_BLOCK_SIZE - 1)
-                / CP_BLOCK_SIZE)
-                * CP_BLOCK_SIZE) as i64;
-        let mut bwt = vec![DUMMY_CHAR; usize::try_from(ref_seq_len_aligned).expect("aligned len")];
-        let mut sentinel_index = -1_i64;
-        for i in 0..ref_seq_len_with_sentinel {
-            let sai = sa_bwt[usize::try_from(i).expect("sa idx")];
-            if sai == 0 {
-                bwt[usize::try_from(i).expect("bwt idx")] = 4;
-                sentinel_index = i;
-            } else {
-                let c = binary_seq[usize::try_from(sai - 1).expect("binary idx")];
-                assert!(c < 4, "ERROR! i = {i}, c = {c}");
-                bwt[usize::try_from(i).expect("bwt idx")] = c;
-            }
-        }
-
-        // create checkpointed occ
-        let cp_occ_size =
-            (usize::try_from(ref_seq_len_with_sentinel).expect("cp len") >> CP_SHIFT) + 1;
-        let mut cp_occ = vec![CP_OCC::default(); cp_occ_size];
-        let mut cp_count = [0_i64; 16];
-        for i in 0..usize::try_from(ref_seq_len_with_sentinel).expect("loop len") {
-            if (i & CP_MASK) == 0 {
-                let mut cpo = CP_OCC::default();
-                cpo.cp_count.copy_from_slice(&cp_count[..4]);
-                for j in 0..CP_BLOCK_SIZE {
-                    for slot in &mut cpo.one_hot_bwt_str {
-                        *slot <<= 1;
-                    }
-                    let c = bwt[i + j];
-                    if c < 4 {
-                        cpo.one_hot_bwt_str[usize::from(c)] += 1;
-                    }
-                }
-                cp_occ[i >> CP_SHIFT] = cpo;
-            }
-            cp_count[usize::from(bwt[i])] += 1;
-        }
-        write_cp_occ_slice_le(&mut outstream, &cp_occ);
-        self.cp_occ = cp_occ.clone();
-
-        let sa_len = (usize::try_from(ref_seq_len_with_sentinel).expect("sa len") >> SA_COMPX) + 1;
-        let mut sa_ls_word = vec![0_u32; sa_len];
-        let mut sa_ms_byte = vec![0_i8; sa_len];
-        let mut pos = 0_usize;
-        for (i, value) in sa_bwt.iter().enumerate() {
-            if (i & SA_COMPX_MASK) == 0 {
-                sa_ls_word[pos] = (*value & 0xffff_ffff) as u32;
-                sa_ms_byte[pos] = ((*value >> 32) & 0xff) as i8;
-                pos += 1;
-            }
-        }
-        write_i8_slice(&mut outstream, &sa_ms_byte);
-        write_u32_slice_le(&mut outstream, &sa_ls_word);
-        outstream
-            .write_all(&sentinel_index.to_le_bytes())
-            .expect("write sentinel");
-
-        self.reference_seq_len = ref_seq_len_with_sentinel;
-        self.sentinel_index = sentinel_index;
-        self.count = *count;
-        self.sa_ms_byte = sa_ms_byte;
-        self.sa_ls_word = sa_ls_word;
-        0
-    }
-
-    fn build_fm_index_from_suffixes<T>(
+    fn build_fm_index<T>(
         &mut self,
         binary_seq: &[u8],
         ref_seq_len: i64,
         suffixes: Vec<T>,
         count: &[i64; 5],
-    ) where
+    ) -> io::Result<()>
+    where
         T: Copy + Into<i64>,
     {
         let ref_seq_len_with_sentinel = ref_seq_len + 1;
@@ -535,10 +450,11 @@ impl FMI_search {
                 * CP_BLOCK_SIZE) as i64;
         let ref_seq_len_with_sentinel_usize =
             usize::try_from(ref_seq_len_with_sentinel).expect("sa len");
-        let mut bwt = vec![DUMMY_CHAR; usize::try_from(ref_seq_len_aligned).expect("aligned len")];
+        let bwt_len = usize::try_from(ref_seq_len_aligned).expect("aligned len");
+        let mut bwt = try_filled_vec(DUMMY_CHAR, bwt_len)?;
         let sa_len = (ref_seq_len_with_sentinel_usize >> SA_COMPX) + 1;
-        let mut sa_ls_word = vec![0_u32; sa_len];
-        let mut sa_ms_byte = vec![0_i8; sa_len];
+        let mut sa_ls_word = try_filled_vec(0_u32, sa_len)?;
+        let mut sa_ms_byte = try_filled_vec(0_i8, sa_len)?;
         let mut sentinel_index = -1_i64;
         let mut pos = 0_usize;
         for i in 0..ref_seq_len_with_sentinel_usize {
@@ -566,7 +482,7 @@ impl FMI_search {
         // create checkpointed occ
         let cp_occ_size =
             (usize::try_from(ref_seq_len_with_sentinel).expect("cp len") >> CP_SHIFT) + 1;
-        let mut cp_occ = vec![CP_OCC::default(); cp_occ_size];
+        let mut cp_occ = try_filled_vec(CP_OCC::default(), cp_occ_size)?;
         let mut cp_count = [0_i64; 16];
         for i in 0..usize::try_from(ref_seq_len_with_sentinel).expect("loop len") {
             if (i & CP_MASK) == 0 {
@@ -592,64 +508,44 @@ impl FMI_search {
         self.count = *count;
         self.sa_ms_byte = sa_ms_byte;
         self.sa_ls_word = sa_ls_word;
+        Ok(())
     }
 
     /// Build the full FM-index for the `.pac` reference at `self.file_name`.
     ///
     /// Decodes the packed reference via [`pac2nt`], 2-bit-encodes it to a
     /// `<prefix>.0123` file, computes the cumulative base counts, runs SA-IS
-    /// to obtain the suffix array (falling back to a naive comparator-sort
-    /// when the reference exceeds `i32::MAX` bases), and delegates the
-    /// checkpointed-FM emit to [`build_fm_index`]-internal helpers.
+    /// to obtain the suffix array, and delegates the checkpointed-FM emit to
+    /// [`build_fm_index`].
     ///
-    /// # Returns
-    /// Always `0` on success.
     #[doc = "Original function: FMI_search::build_index:306"]
-    pub fn build_index(&mut self) -> i32 {
-        let prefix = self.file_name.clone();
-        let pac_file_name = format!("{prefix}.pac");
-        let mut reference_seq = String::new();
-        self.pac2nt(&pac_file_name, &mut reference_seq);
-        let binary_ref_seq = self.index_reference(reference_seq);
-        std::fs::write(format!("{prefix}.0123"), &binary_ref_seq).expect("write binary ref");
+    pub fn build_index(&mut self) -> Result<()> {
+        let prefix = &self.file_name;
         let outname = format!("{prefix}{CP_FILENAME_SUFFIX}");
-        let mut outstream = BufWriter::with_capacity(
-            1 << 20,
-            File::create(&outname)
-                .unwrap_or_else(|e| panic!("fail to open file '{outname}' : {e}")),
-        );
-        outstream
-            .write_all(&self.reference_seq_len.to_le_bytes())
-            .expect("write ref len");
-        for value in self.count {
-            outstream
-                .write_all(&value.to_le_bytes())
-                .expect("write count");
-        }
-        write_cp_occ_slice_le(&mut outstream, &self.cp_occ);
-        write_i8_slice(&mut outstream, &self.sa_ms_byte);
-        write_u32_slice_le(&mut outstream, &self.sa_ls_word);
-        outstream
-            .write_all(&self.sentinel_index.to_le_bytes())
-            .expect("write sentinel");
-        0
+        let binary_name = format!("{prefix}.0123");
+        let reference_seq = Self::pac2nt(&format!("{prefix}.pac"))?;
+        let binary_ref_seq = self.index_reference(reference_seq)?;
+        write_file(&binary_name, |w| w.write_all(&binary_ref_seq))?;
+        write_file(&outname, |w| {
+            w.write_all(&self.reference_seq_len.to_le_bytes())?;
+            for value in self.count {
+                w.write_all(&value.to_le_bytes())?;
+            }
+            write_cp_occ_slice_le(w, &self.cp_occ)?;
+            write_i8_slice(w, &self.sa_ms_byte)?;
+            write_u32_slice_le(w, &self.sa_ls_word)?;
+            w.write_all(&self.sentinel_index.to_le_bytes())
+        })
     }
 
     pub(crate) fn from_packed_reference(
         mut bns: crate::bwa_mem2::bntseq::bntseq_t,
         pac: Vec<u8>,
-    ) -> Result<(Self, Vec<u8>), String> {
-        let len = usize::try_from(bns.l_pac).map_err(|_| "invalid reference length")?;
-        if len == 0 {
-            return Err("reference has no bases".into());
-        }
-        if len as u64 > (0x7fff_ffff_ff - 1) / 2 || len.checked_mul(2).is_none() {
-            return Err("reference is too long for BWA-MEM2".into());
-        }
+    ) -> Result<(Self, Vec<u8>)> {
+        let len = bns.l_pac as usize;
+        Self::check_reference_len(len)?;
         let mut index = Self::ctor("");
-        let mut reference = String::new();
-        append_bidirectional_reference(&pac, len, &mut reference);
-        let reference = index.index_reference(reference);
+        let reference = index.index_reference(bidirectional_reference(&pac, len)?)?;
         index.init_search_masks();
         for value in &mut index.count {
             *value += 1;
@@ -664,10 +560,11 @@ impl FMI_search {
         Ok((index, reference))
     }
 
-    fn index_reference(&mut self, reference_seq: String) -> Vec<u8> {
+    fn index_reference(&mut self, reference_seq: String) -> Result<Vec<u8>> {
         let pac_len = i64::try_from(reference_seq.len()).expect("reference seq len");
 
-        let mut binary_ref_seq = Vec::with_capacity(usize::try_from(pac_len).expect("cap"));
+        let no_memory = |e| Error::io("failed to build the index", e);
+        let mut binary_ref_seq = try_vec(reference_seq.len()).map_err(no_memory)?;
         let mut count = [0_i64; 16];
         for c in reference_seq.bytes() {
             let v = match c {
@@ -689,10 +586,12 @@ impl FMI_search {
         count[0] = 0;
 
         let counts5 = [count[0], count[1], count[2], count[3], count[4]];
-        let suffixes = sais_suffixes_i64_upstream_port_mapped(reference_seq.as_bytes());
+        let suffixes =
+            sais_suffixes_i64_upstream_port_mapped(reference_seq.as_bytes()).map_err(no_memory)?;
         drop(reference_seq);
-        self.build_fm_index_from_suffixes(&binary_ref_seq, pac_len, suffixes, &counts5);
-        binary_ref_seq
+        self.build_fm_index(&binary_ref_seq, pac_len, suffixes, &counts5)
+            .map_err(no_memory)?;
+        Ok(binary_ref_seq)
     }
 
     /// Load the checkpointed FM-index from `<self.file_name>.bwt.2bit.64`
@@ -701,59 +600,178 @@ impl FMI_search {
     ///
     /// Initialises `one_hot_mask_array`, the per-`CP_BLOCK_SIZE` `cp_occ`
     /// table, the downsampled suffix array (`sa_ms_byte` / `sa_ls_word`),
-    /// and the sentinel index. Panics on any I/O failure.
+    /// and the sentinel index.
+    ///
+    /// The sizes and the totals are checked. The feature `validateinput` adds a pass over the
+    /// contents. Without it, the search relies on the files being as `build_index` wrote them.
     #[doc = "Original function: FMI_search::load_index:384"]
-    pub fn load_index(&mut self) {
+    pub fn load_index(&mut self) -> Result<()> {
         self.init_search_masks();
 
         let ref_file_name = self.file_name.clone();
         let cp_file_name = format!("{ref_file_name}{CP_FILENAME_SUFFIX}");
+        let invalid = |what: &str| Error::InvalidIndex(format!("'{cp_file_name}': {what}"));
+        let io_error = |e| Error::io(format!("failed to read '{cp_file_name}'"), e);
         // Read the large index arrays directly into their final allocations,
         // matching upstream's bulk fread calls.
         let mut cpstream = File::open(&cp_file_name)
-            .unwrap_or_else(|e| panic!("ERROR! Unable to open the file: {cp_file_name}: {e}"));
+            .map_err(|e| Error::io(format!("Unable to open the file: {cp_file_name}"), e))?;
+        let file_len = cpstream.metadata().map_err(io_error)?.len();
 
-        eprintln!("* Index file found. Loading index from {cp_file_name}");
-        self.reference_seq_len = read_i64(&mut cpstream);
-        assert!(self.reference_seq_len > 0);
-        assert!(self.reference_seq_len <= 0x7fff_ffff_ff);
-        eprintln!(
-            "* Reference seq len for bi-index = {}",
-            self.reference_seq_len
-        );
+        self.reference_seq_len = read_i64(&mut cpstream).map_err(io_error)?;
+        if !(2..=MAX_REFERENCE_SEQ_LEN).contains(&self.reference_seq_len) {
+            return Err(invalid("wrong reference length"));
+        }
+        let cp_occ_size = (self.reference_seq_len >> CP_SHIFT) + 1;
+        let sa_size = (self.reference_seq_len >> SA_COMPX) + 1;
+        let expected_len = 8 + 5 * 8 + cp_occ_size * 64 + sa_size * 5 + 8;
+        if file_len != expected_len as u64 {
+            return Err(invalid(&format!(
+                "expected {expected_len} bytes, found {file_len}"
+            )));
+        }
+        let too_long = |_| Error::InvalidIndex("too long for this platform".into());
+        let cp_occ_size = usize::try_from(cp_occ_size).map_err(too_long)?;
+        let sa_size = usize::try_from(sa_size).map_err(too_long)?;
 
         // create checkpointed occ
-        let cp_occ_size =
-            usize::try_from((self.reference_seq_len >> CP_SHIFT) + 1).expect("cp occ size");
         for slot in &mut self.count {
-            *slot = read_i64(&mut cpstream);
+            *slot = read_i64(&mut cpstream).map_err(io_error)?;
         }
-
-        self.cp_occ = read_cp_occ_vec_le(&mut cpstream, cp_occ_size);
+        self.cp_occ = read_cp_occ_vec_le(&mut cpstream, cp_occ_size).map_err(io_error)?;
         // update read count structure
         for value in &mut self.count {
-            *value += 1;
+            *value = value.wrapping_add(1);
+        }
+        self.sa_ms_byte = read_i8_vec(&mut cpstream, sa_size).map_err(io_error)?;
+        self.sa_ls_word = read_u32_vec_le(&mut cpstream, sa_size).map_err(io_error)?;
+        self.sentinel_index = read_i64(&mut cpstream).map_err(io_error)?;
+        self.check_totals().map_err(invalid)?;
+
+        self.base.bwa_idx_load_ele(&ref_file_name, BWA_IDX_ALL)?;
+        if let Some(bns) = &self.base.idx.bns {
+            if bns.l_pac * 2 + 1 != self.reference_seq_len {
+                return Err(invalid("belongs to another reference"));
+            }
+        }
+        #[cfg(feature = "validateinput")]
+        self.check_contents().map_err(invalid)?;
+        Ok(())
+    }
+
+    /// Check what can be checked without going through the arrays.
+    fn check_totals(&self) -> std::result::Result<(), &'static str> {
+        let n = self.reference_seq_len;
+        if self.count[0] != 1 || self.count[4] != n || !self.count.is_sorted() {
+            return Err("wrong base counts");
+        }
+        if !(0..n).contains(&self.sentinel_index) {
+            return Err("wrong sentinel");
+        }
+        let last = &self.cp_occ[self.cp_occ.len() - 1];
+        for (c, range) in self.count.windows(2).enumerate() {
+            let total = last.cp_count[c].checked_add(last.one_hot_bwt_str[c].count_ones().into());
+            if total != Some(range[1] - range[0]) {
+                return Err("the occurrence table does not match the base counts");
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the index against the packed reference in one pass over each.
+    ///
+    /// Every entry has to fit to its row: the suffix starts with the base of the row, and the base
+    /// before it is the one in the BWT. This finds nearly all damage, and files of different
+    /// references with the same length, but it does not prove that the suffixes are in order.
+    #[cfg(any(test, feature = "validateinput"))]
+    fn check_contents(&self) -> std::result::Result<(), &'static str> {
+        let n = self.reference_seq_len;
+        let l_pac = (n - 1) / 2;
+        let pac = &self.base.idx.pac;
+        if (pac.len() as i64) < (l_pac + 3) / 4 {
+            return Err("the packed reference is too short");
         }
 
-        let reference_seq_len_ =
-            usize::try_from((self.reference_seq_len >> SA_COMPX) + 1).expect("compressed sa len");
-        self.sa_ms_byte = read_i8_vec(&mut cpstream, reference_seq_len_);
-        self.sa_ls_word = read_u32_vec_le(&mut cpstream, reference_seq_len_);
-
-        self.sentinel_index = read_i64(&mut cpstream);
-        eprintln!("* sentinel-index: {}", self.sentinel_index);
-
-        eprintln!("* Count:");
-        for (i, count) in self.count.iter().enumerate() {
-            eprintln!("{i},\t{count}");
+        let mut count = [0_i64; 4];
+        for (block, start) in self.cp_occ.iter().zip((0_i64..).step_by(CP_BLOCK_SIZE)) {
+            if block.cp_count != count {
+                return Err("damaged occurrence table");
+            }
+            // One base in every row, except in that of the sentinel and after the end
+            let mut expected = match n - start {
+                rows @ 1..=63 => u64::MAX << (64 - rows),
+                0 => 0,
+                _ => u64::MAX,
+            };
+            if (start..start + 64).contains(&self.sentinel_index) {
+                expected &= !(1 << (63 - (self.sentinel_index - start)));
+            }
+            let mut seen = 0;
+            for (count, &bits) in count.iter_mut().zip(&block.one_hot_bwt_str) {
+                if seen & bits != 0 {
+                    return Err("damaged occurrence table");
+                }
+                seen |= bits;
+                *count += i64::from(bits.count_ones());
+            }
+            if seen != expected {
+                return Err("damaged occurrence table or sentinel");
+            }
         }
-        eprintln!();
-        eprintln!(
-            "* Reading other elements of the index from files {}",
-            ref_file_name
-        );
-        self.base.bwa_idx_load_ele(&ref_file_name, BWA_IDX_ALL);
-        eprintln!("* Done reading Index!!");
+
+        let base = |pos: i64| {
+            let forward = pos.min(n - 2 - pos);
+            let bits = pac[(forward >> 2) as usize] >> ((3 - (forward & 3)) << 1);
+            usize::from(if pos < l_pac {
+                bits & 3
+            } else {
+                3 - (bits & 3)
+            })
+        };
+        let entries = self.sa_ms_byte.iter().zip(&self.sa_ls_word);
+        for (row, (&ms, &ls)) in (0..n).step_by(1 << SA_COMPX).zip(entries) {
+            let pos = (i64::from(ms) << 32) + i64::from(ls);
+            if !(0..n).contains(&pos) || (pos == n - 1) != (row == 0) {
+                return Err("damaged suffix array");
+            }
+            if row > 0 {
+                let c = base(pos);
+                if !(self.count[c]..self.count[c + 1]).contains(&row) {
+                    return Err("the suffix array does not match the reference");
+                }
+            }
+            let block = &self.cp_occ[(row >> CP_SHIFT) as usize];
+            let bit = 1_u64 << (63 - (row & CP_MASK as i64));
+            let matches = if pos == 0 {
+                row == self.sentinel_index
+            } else {
+                block.one_hot_bwt_str[base(pos - 1)] & bit != 0
+            };
+            if !matches {
+                return Err("the suffix array does not match the reference");
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the contents of `<prefix>.0123` against the packed reference.
+    #[cfg(any(test, feature = "validateinput"))]
+    pub(crate) fn check_reference(&self, reference: &[u8]) -> Result<()> {
+        let pac = &self.base.idx.pac;
+        let (forward, reverse) = reference.split_at(reference.len() / 2);
+        let same = forward.len() == reverse.len()
+            && forward.len().div_ceil(4) <= pac.len()
+            && (forward.iter().zip(reverse.iter().rev()).enumerate()).all(|(i, (&f, &r))| {
+                let c = (pac[i >> 2] >> ((3 - (i & 3)) << 1)) & 3;
+                f == c && r == 3 - c
+            });
+        if !same {
+            return Err(Error::InvalidIndex(format!(
+                "'{}.0123' does not match the packed reference",
+                self.file_name
+            )));
+        }
+        Ok(())
     }
 
     fn init_search_masks(&mut self) {
@@ -764,6 +782,13 @@ impl FMI_search {
         for i in 2..64 {
             self.one_hot_mask_array[i] = (self.one_hot_mask_array[i - 1] >> 1) | base;
         }
+    }
+
+    /// Warm the two checkpoint blocks that [`Self::backward_ext`] reads for `smem`.
+    #[inline(always)]
+    fn prefetch_interval(&self, smem: &SMEM) {
+        prefetch(&self.cp_occ, (smem.k >> CP_SHIFT) as usize);
+        prefetch(&self.cp_occ, ((smem.k + smem.s) >> CP_SHIFT) as usize);
     }
 
     /// Advance one SMEM-search step per active read on the calling thread.
@@ -786,6 +811,7 @@ impl FMI_search {
     /// * `minSeedLen` - minimum seed length to emit.
     /// * `match_array` - destination SMEMs; new entries are pushed.
     /// * `num_total_smem` - running total of emitted SMEMs; incremented in-place.
+    /// * `prev_array` - scratch, to be reused by the caller.
     #[doc = "Original function: FMI_search::getSMEMsOnePosOneThread:496"]
     pub fn get_smems_one_pos_one_thread(
         &self,
@@ -801,30 +827,39 @@ impl FMI_search {
         minSeedLen: i32,
         match_array: &mut Vec<SMEM>,
         num_total_smem: &mut i64,
+        prev_array: &mut Vec<SMEM>,
     ) {
         let mut total = *num_total_smem;
         let need = max_readlength.max(0) as usize;
-        let mut prev_array = vec![SMEM::default(); need];
-        self.get_smems_one_pos_one_thread_inner(
-            enc_qdb,
-            query_pos_array,
-            min_intv_array,
-            rid_array,
-            numReads,
-            _batch_size,
-            seq_,
-            query_cum_len_ar,
-            max_readlength,
-            minSeedLen,
-            match_array,
-            num_total_smem,
-            &mut total,
-            &mut prev_array,
+        if prev_array.len() < need {
+            prev_array.resize(need, SMEM::default());
+        }
+        with_popcnt(
+            #[inline(always)]
+            || {
+                self.get_smems_one_pos_one_thread_inner(
+                    enc_qdb,
+                    query_pos_array,
+                    min_intv_array,
+                    rid_array,
+                    numReads,
+                    _batch_size,
+                    seq_,
+                    query_cum_len_ar,
+                    max_readlength,
+                    minSeedLen,
+                    match_array,
+                    num_total_smem,
+                    &mut total,
+                    prev_array,
+                )
+            },
         );
         *num_total_smem = total;
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn get_smems_one_pos_one_thread_inner(
         &self,
         enc_qdb: &[u8],
@@ -904,16 +939,8 @@ impl FMI_search {
                         // Mirror upstream's ENABLE_PREFETCH: warm cp_occ for next-iter k/l reads.
                         // Next iteration will read cp_occ[smem.l>>CP_SHIFT] and
                         // cp_occ[(smem.l+smem.s)>>CP_SHIFT] (after the k/l swap inside backward_ext).
-                        // _mm_prefetch on invalid addresses is a silent no-op (no fault) so the
-                        // bounds checks are unnecessary; smem.l is already within valid BWT range.
-                        #[cfg(target_arch = "x86_64")]
-                        unsafe {
-                            use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-                            let k_idx = (smem.l >> CP_SHIFT) as usize;
-                            let l_idx = ((smem.l + smem.s) >> CP_SHIFT) as usize;
-                            _mm_prefetch(self.cp_occ.as_ptr().add(k_idx) as *const i8, _MM_HINT_T0);
-                            _mm_prefetch(self.cp_occ.as_ptr().add(l_idx) as *const i8, _MM_HINT_T0);
-                        }
+                        prefetch(&self.cp_occ, (smem.l >> CP_SHIFT) as usize);
+                        prefetch(&self.cp_occ, ((smem.l + smem.s) >> CP_SHIFT) as usize);
                     } else {
                         break;
                     }
@@ -941,46 +968,16 @@ impl FMI_search {
                                           // cp_occ[(smem.k+smem.s)>>CP_SHIFT]. The next iter's smem is prev_array[p+1]
                                           // (or [0] when first while breaks into second), known up-front. Warming those
                                           // lines hides the DRAM latency that dominates the SMEM hot loop.
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-                        if num_prev > 0 {
-                            let smem0 = prev_array[0];
-                            let k_idx = (smem0.k >> CP_SHIFT) as usize;
-                            let l_idx = ((smem0.k + smem0.s) >> CP_SHIFT) as usize;
-                            unsafe {
-                                _mm_prefetch(
-                                    self.cp_occ.as_ptr().add(k_idx) as *const i8,
-                                    _MM_HINT_T0,
-                                );
-                                _mm_prefetch(
-                                    self.cp_occ.as_ptr().add(l_idx) as *const i8,
-                                    _MM_HINT_T0,
-                                );
-                            }
-                        }
+                    if num_prev > 0 {
+                        self.prefetch_interval(&prev_array[0]);
                     }
 
                     while p < num_prev {
                         let smem = prev_array[p];
                         // Prefetch next iter's cp_occ (whichever path we take, p+1 is consumed
                         // either by this loop or the next).
-                        #[cfg(target_arch = "x86_64")]
                         if p + 1 < num_prev {
-                            use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-                            let next_smem = prev_array[p + 1];
-                            let k_idx = (next_smem.k >> CP_SHIFT) as usize;
-                            let l_idx = ((next_smem.k + next_smem.s) >> CP_SHIFT) as usize;
-                            unsafe {
-                                _mm_prefetch(
-                                    self.cp_occ.as_ptr().add(k_idx) as *const i8,
-                                    _MM_HINT_T0,
-                                );
-                                _mm_prefetch(
-                                    self.cp_occ.as_ptr().add(l_idx) as *const i8,
-                                    _MM_HINT_T0,
-                                );
-                            }
+                            self.prefetch_interval(&prev_array[p + 1]);
                         }
                         let mut new_smem = self.backward_ext(smem, a);
                         new_smem.m = j_u32;
@@ -988,6 +985,7 @@ impl FMI_search {
                         if (new_smem.s < min_intv) && (smem.n - smem.m + 1 >= min_seed_len_u32) {
                             match_array.push(smem);
                             *total += 1;
+                            p += 1;
                             break;
                         }
                         if (new_smem.s >= min_intv) && (new_smem.s != curr_s) {
@@ -1002,22 +1000,8 @@ impl FMI_search {
 
                     while p < num_prev {
                         let smem = prev_array[p];
-                        #[cfg(target_arch = "x86_64")]
                         if p + 1 < num_prev {
-                            use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-                            let next_smem = prev_array[p + 1];
-                            let k_idx = (next_smem.k >> CP_SHIFT) as usize;
-                            let l_idx = ((next_smem.k + next_smem.s) >> CP_SHIFT) as usize;
-                            unsafe {
-                                _mm_prefetch(
-                                    self.cp_occ.as_ptr().add(k_idx) as *const i8,
-                                    _MM_HINT_T0,
-                                );
-                                _mm_prefetch(
-                                    self.cp_occ.as_ptr().add(l_idx) as *const i8,
-                                    _MM_HINT_T0,
-                                );
-                            }
+                            self.prefetch_interval(&prev_array[p + 1]);
                         }
                         let mut new_smem = self.backward_ext(smem, a);
                         new_smem.m = j_u32;
@@ -1086,6 +1070,7 @@ impl FMI_search {
         let mut num_active = numReads;
         *num_total_smem = 0;
         let mut query_pos_array = vec![0_i16; num_reads];
+        let mut prev_array = Vec::new();
 
         loop {
             let mut tail = 0_usize;
@@ -1112,6 +1097,7 @@ impl FMI_search {
                 minSeedLen,
                 match_array,
                 num_total_smem,
+                &mut prev_array,
             );
             num_active = tail as i32;
             if num_active <= 0 {
@@ -1140,6 +1126,34 @@ impl FMI_search {
     /// Number of seeds appended.
     #[doc = "Original function: FMI_search::bwtSeedStrategyAllPosOneThread:726"]
     pub fn bwt_seed_strategy_all_pos_one_thread(
+        &self,
+        enc_qdb: &[u8],
+        max_intv_array: &[i32],
+        numReads: i32,
+        seq_: &[bseq1_t],
+        query_cum_len_ar: &[i32],
+        minSeedLen: i32,
+        match_array: &mut Vec<SMEM>,
+    ) -> i64 {
+        with_popcnt(
+            #[inline(always)]
+            || {
+                self.bwt_seed_strategy_all_pos_one_thread_inner(
+                    enc_qdb,
+                    max_intv_array,
+                    numReads,
+                    seq_,
+                    query_cum_len_ar,
+                    minSeedLen,
+                    match_array,
+                )
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn bwt_seed_strategy_all_pos_one_thread_inner(
         &self,
         enc_qdb: &[u8],
         max_intv_array: &[i32],
@@ -1192,6 +1206,8 @@ impl FMI_search {
                             new_smem.l = new_smem_.k;
                             new_smem.n = j as u32;
                             smem = new_smem;
+                            prefetch(&self.cp_occ, (smem.k >> CP_SHIFT) as usize);
+                            prefetch(&self.cp_occ, (smem.l >> CP_SHIFT) as usize);
 
                             if (smem.s < i64::from(max_intv_array[i]))
                                 && ((smem.n as i32 - smem.m as i32 + 1) >= minSeedLen)
@@ -1462,48 +1478,40 @@ impl FMI_search {
         let y_sp = (sp & CP_MASK as i64) as usize;
         let occ_id_ep = (ep >> CP_SHIFT) as usize;
         let y_ep = (ep & CP_MASK as i64) as usize;
-        let (k0, s0, k1, s1, k2, s2, k3, s3) = unsafe {
-            let entry_sp = self.cp_occ.get_unchecked(occ_id_sp);
-            let entry_ep = self.cp_occ.get_unchecked(occ_id_ep);
-            let mask_sp = *self.one_hot_mask_array.get_unchecked(y_sp);
-            let mask_ep = *self.one_hot_mask_array.get_unchecked(y_ep);
+        let (k0, s0, k1, s1, k2, s2, k3, s3) = {
+            let entry_sp = &self.cp_occ[occ_id_sp];
+            let entry_ep = &self.cp_occ[occ_id_ep];
+            let mask_sp = self.one_hot_mask_array[y_sp];
+            let mask_ep = self.one_hot_mask_array[y_ep];
 
-            let one_hot_sp0 = *entry_sp.one_hot_bwt_str.get_unchecked(0);
-            let one_hot_ep0 = *entry_ep.one_hot_bwt_str.get_unchecked(0);
-            let occ_sp0 = *entry_sp.cp_count.get_unchecked(0)
-                + i64::from(countbits_64(one_hot_sp0 & mask_sp));
-            let occ_ep0 = *entry_ep.cp_count.get_unchecked(0)
-                + i64::from(countbits_64(one_hot_ep0 & mask_ep));
+            let one_hot_sp0 = entry_sp.one_hot_bwt_str[0];
+            let one_hot_ep0 = entry_ep.one_hot_bwt_str[0];
+            let occ_sp0 = entry_sp.cp_count[0] + i64::from(countbits_64(one_hot_sp0 & mask_sp));
+            let occ_ep0 = entry_ep.cp_count[0] + i64::from(countbits_64(one_hot_ep0 & mask_ep));
 
-            let one_hot_sp1 = *entry_sp.one_hot_bwt_str.get_unchecked(1);
-            let one_hot_ep1 = *entry_ep.one_hot_bwt_str.get_unchecked(1);
-            let occ_sp1 = *entry_sp.cp_count.get_unchecked(1)
-                + i64::from(countbits_64(one_hot_sp1 & mask_sp));
-            let occ_ep1 = *entry_ep.cp_count.get_unchecked(1)
-                + i64::from(countbits_64(one_hot_ep1 & mask_ep));
+            let one_hot_sp1 = entry_sp.one_hot_bwt_str[1];
+            let one_hot_ep1 = entry_ep.one_hot_bwt_str[1];
+            let occ_sp1 = entry_sp.cp_count[1] + i64::from(countbits_64(one_hot_sp1 & mask_sp));
+            let occ_ep1 = entry_ep.cp_count[1] + i64::from(countbits_64(one_hot_ep1 & mask_ep));
 
-            let one_hot_sp2 = *entry_sp.one_hot_bwt_str.get_unchecked(2);
-            let one_hot_ep2 = *entry_ep.one_hot_bwt_str.get_unchecked(2);
-            let occ_sp2 = *entry_sp.cp_count.get_unchecked(2)
-                + i64::from(countbits_64(one_hot_sp2 & mask_sp));
-            let occ_ep2 = *entry_ep.cp_count.get_unchecked(2)
-                + i64::from(countbits_64(one_hot_ep2 & mask_ep));
+            let one_hot_sp2 = entry_sp.one_hot_bwt_str[2];
+            let one_hot_ep2 = entry_ep.one_hot_bwt_str[2];
+            let occ_sp2 = entry_sp.cp_count[2] + i64::from(countbits_64(one_hot_sp2 & mask_sp));
+            let occ_ep2 = entry_ep.cp_count[2] + i64::from(countbits_64(one_hot_ep2 & mask_ep));
 
-            let one_hot_sp3 = *entry_sp.one_hot_bwt_str.get_unchecked(3);
-            let one_hot_ep3 = *entry_ep.one_hot_bwt_str.get_unchecked(3);
-            let occ_sp3 = *entry_sp.cp_count.get_unchecked(3)
-                + i64::from(countbits_64(one_hot_sp3 & mask_sp));
-            let occ_ep3 = *entry_ep.cp_count.get_unchecked(3)
-                + i64::from(countbits_64(one_hot_ep3 & mask_ep));
+            let one_hot_sp3 = entry_sp.one_hot_bwt_str[3];
+            let one_hot_ep3 = entry_ep.one_hot_bwt_str[3];
+            let occ_sp3 = entry_sp.cp_count[3] + i64::from(countbits_64(one_hot_sp3 & mask_sp));
+            let occ_ep3 = entry_ep.cp_count[3] + i64::from(countbits_64(one_hot_ep3 & mask_ep));
 
             (
-                *self.count.get_unchecked(0) + occ_sp0,
+                self.count[0] + occ_sp0,
                 occ_ep0 - occ_sp0,
-                *self.count.get_unchecked(1) + occ_sp1,
+                self.count[1] + occ_sp1,
                 occ_ep1 - occ_sp1,
-                *self.count.get_unchecked(2) + occ_sp2,
+                self.count[2] + occ_sp2,
                 occ_ep2 - occ_sp2,
-                *self.count.get_unchecked(3) + occ_sp3,
+                self.count[3] + occ_sp3,
                 occ_ep3 - occ_sp3,
             )
         };
@@ -1554,8 +1562,8 @@ impl FMI_search {
         debug_assert!(pos >= 0 && (pos as usize) < self.sa_ms_byte.len());
         debug_assert!((pos as usize) < self.sa_ls_word.len());
         let pos_us = pos as usize;
-        let ms = unsafe { *self.sa_ms_byte.get_unchecked(pos_us) };
-        let ls = unsafe { *self.sa_ls_word.get_unchecked(pos_us) };
+        let ms = self.sa_ms_byte[pos_us];
+        let ls = self.sa_ls_word[pos_us];
         (i64::from(ms) << 32) + i64::from(ls)
     }
 
@@ -1656,10 +1664,9 @@ impl FMI_search {
     pub fn get_sa_entry_compressed(&self, pos: i64, _tid: i32) -> i64 {
         if (pos & SA_COMPX_MASK as i64) == 0 {
             let idx = (pos >> SA_COMPX) as usize;
-            debug_assert!(idx < self.sa_ms_byte.len() && idx < self.sa_ls_word.len());
-            unsafe {
-                let ms = *self.sa_ms_byte.get_unchecked(idx);
-                let ls = *self.sa_ls_word.get_unchecked(idx);
+            {
+                let ms = self.sa_ms_byte[idx];
+                let ls = self.sa_ls_word[idx];
                 return (i64::from(ms) << 32) + i64::from(ls);
             }
         }
@@ -1680,10 +1687,9 @@ impl FMI_search {
         }
 
         let idx = (sp >> SA_COMPX) as usize;
-        debug_assert!(idx < self.sa_ms_byte.len() && idx < self.sa_ls_word.len());
-        unsafe {
-            let ms = *self.sa_ms_byte.get_unchecked(idx);
-            let ls = *self.sa_ls_word.get_unchecked(idx);
+        {
+            let ms = self.sa_ms_byte[idx];
+            let ls = self.sa_ls_word[idx];
             (i64::from(ms) << 32) + i64::from(ls) + offset
         }
     }
@@ -1760,14 +1766,13 @@ impl FMI_search {
     /// # Returns
     /// `1` when `*sa_entry` holds a final SA value, `0` when the walk must continue.
     #[doc = "Original function: FMI_search::call_one_step:1202"]
-    #[inline]
+    #[inline(always)]
     pub fn call_one_step(&self, pos: i64, sa_entry: &mut i64, offset: &mut i64) -> i64 {
         if (pos & SA_COMPX_MASK as i64) == 0 {
             let idx = (pos >> SA_COMPX) as usize;
-            debug_assert!(idx < self.sa_ms_byte.len() && idx < self.sa_ls_word.len());
-            unsafe {
-                let ms = *self.sa_ms_byte.get_unchecked(idx);
-                let ls = *self.sa_ls_word.get_unchecked(idx);
+            {
+                let ms = self.sa_ms_byte[idx];
+                let ls = self.sa_ls_word[idx];
                 *sa_entry = (i64::from(ms) << 32) + i64::from(ls);
             }
             return 1;
@@ -1776,7 +1781,9 @@ impl FMI_search {
         let sp = pos;
         let b = decode_bwt_base(&self.cp_occ, sp);
         if b == 4 {
-            *sa_entry = 0;
+            // The walk has reached the start of the reference after `offset` steps. Upstream
+            // returns 0 here, which misplaces seeds in the first bases of the reference.
+            *sa_entry = *offset;
             return 1;
         }
 
@@ -1785,10 +1792,9 @@ impl FMI_search {
         *offset += 1;
         if (next_sp & SA_COMPX_MASK as i64) == 0 {
             let idx = (next_sp >> SA_COMPX) as usize;
-            debug_assert!(idx < self.sa_ms_byte.len() && idx < self.sa_ls_word.len());
-            unsafe {
-                let ms = *self.sa_ms_byte.get_unchecked(idx);
-                let ls = *self.sa_ls_word.get_unchecked(idx);
+            {
+                let ms = self.sa_ms_byte[idx];
+                let ls = self.sa_ls_word[idx];
                 *sa_entry = (i64::from(ms) << 32) + i64::from(ls) + *offset;
             }
             1
@@ -1798,15 +1804,11 @@ impl FMI_search {
         }
     }
 
-    /// Prefetch-aware variant of [`get_sa_entries_l1177`] that drives
-    /// [`call_one_step`] manually so the next walk's `cp_occ` line can be
-    /// warmed under the current step's latency.
+    /// Prefetching variant of [`Self::get_sa_entries_l1177`].
     ///
-    /// Buffers the per-SMEM positions and their destination indices in
-    /// thread-local scratch, then walks them in order, prefetching the next
-    /// position's `cp_occ` entry on `x86_64`. Updates `*coord_count_array`
-    /// with the total emitted count and accumulates the number of walks
-    /// driven into `*id_`.
+    /// Each lookup is a walk of up to seven dependent reads from random places in the index.
+    /// Upstream advances 20 walks in turn, one step each, and asks for the block of the next
+    /// step right after each step. The memory latency then overlaps between the walks.
     ///
     /// # Arguments
     /// * `smem_array` - SMEMs to resolve.
@@ -1827,60 +1829,98 @@ impl FMI_search {
         _tid: i32,
         id_: &mut i64,
     ) {
-        let mut pos_ar = Vec::new();
-        let mut map_ar = Vec::new();
-        let mut total_coord_count = 0_usize;
-        let limit = usize::min(smem_array.len(), count as usize);
+        with_popcnt(
+            #[inline(always)]
+            || {
+                let n = self.get_sa_entries_prefetch_inner(smem_array, coord_array, count, max_occ);
+                *coord_count_array += n as i64;
+                *id_ += n as i64;
+            },
+        );
+    }
 
-        for smem in &smem_array[..limit] {
-            let mut c = 0_i32;
-            let hi = smem.k + smem.s;
+    #[inline(always)]
+    fn get_sa_entries_prefetch_inner(
+        &self,
+        smem_array: &[SMEM],
+        coord_array: &mut Vec<i64>,
+        count: i64,
+        max_occ: i32,
+    ) -> usize {
+        const SA_BATCH_SIZE: usize = 20;
+
+        #[derive(Clone, Copy, Default)]
+        struct Walk {
+            pos: i64,
+            offset: i64,
+            /// Which entry of `coord_array` this walk resolves.
+            target: usize,
+        }
+
+        // Positions are replaced by coordinates in place, so upstream's `pos_ar` and `map_ar`
+        // are not needed. Upstream sizes those by the full interval sizes, summed in 32 bits.
+        coord_array.clear();
+        let max_occ = max_occ.max(1);
+        for smem in smem_array.iter().take(count.max(0) as usize) {
             let step = if smem.s > i64::from(max_occ) {
                 smem.s / i64::from(max_occ)
             } else {
                 1
             };
-            let mut j = smem.k;
-            while j < hi && c < max_occ {
-                pos_ar.push(j);
-                map_ar.push(total_coord_count + c as usize);
-                j += step;
-                c += 1;
-            }
-            *coord_count_array += i64::from(c);
-            total_coord_count += c as usize;
+            coord_array.extend(
+                (smem.k..smem.k + smem.s)
+                    .step_by(step as usize)
+                    .take(max_occ as usize),
+            );
         }
+        let id = coord_array.len();
 
-        *id_ += pos_ar.len() as i64;
-        if coord_array.len() < total_coord_count {
-            coord_array.resize(total_coord_count, 0);
-        }
+        // Upstream means to pick the block by whether `pos` has a stored entry, but its test
+        // `pos & SA_COMPX_MASK == 0` is always false and it always prefetches `cp_occ`.
+        let prefetch_step = |pos: i64| {
+            if pos & SA_COMPX_MASK as i64 == 0 {
+                prefetch(&self.sa_ms_byte, (pos >> SA_COMPX) as usize);
+                prefetch(&self.sa_ls_word, (pos >> SA_COMPX) as usize);
+            } else {
+                prefetch(&self.cp_occ, (pos >> CP_SHIFT) as usize);
+            }
+        };
 
-        for (idx, &pos) in pos_ar.iter().enumerate() {
-            // Prefetch cp_occ for the NEXT pos_ar entry while we walk the current one.
-            // Each call_one_step does cp_occ[pos>>CP_SHIFT] if the position isn't at a
-            // compressed SA slot — i.e., 7 of 8 cases. The walks are independent, so
-            // pre-loading the next pos's cp_occ entry hides DRAM latency.
-            #[cfg(target_arch = "x86_64")]
-            if let Some(&next_pos) = pos_ar.get(idx + 1) {
-                use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-                let next_idx = (next_pos >> CP_SHIFT) as usize;
-                unsafe {
-                    _mm_prefetch(self.cp_occ.as_ptr().add(next_idx) as *const i8, _MM_HINT_T0);
+        let mut walks = [Walk::default(); SA_BATCH_SIZE];
+        let mut active = id.min(SA_BATCH_SIZE);
+        let mut next = active;
+        for (target, walk) in walks[..active].iter_mut().enumerate() {
+            walk.pos = coord_array[target];
+            walk.target = target;
+            prefetch_step(walk.pos);
+        }
+        while active > 0 {
+            let mut k = 0;
+            while k < active {
+                let walk = &mut walks[k];
+                let mut sp = 0_i64;
+                if self.call_one_step(walk.pos, &mut sp, &mut walk.offset) == 0 {
+                    walk.pos = sp;
+                } else {
+                    coord_array[walk.target] = sp;
+                    if next == id {
+                        // Nothing left to start: close the gap with the last walk.
+                        active -= 1;
+                        walks[k] = walks[active];
+                        continue;
+                    }
+                    *walk = Walk {
+                        pos: coord_array[next],
+                        offset: 0,
+                        target: next,
+                    };
+                    next += 1;
                 }
-            }
-            let mut working = pos;
-            let mut sp = 0_i64;
-            let mut offset = 0_i64;
-            loop {
-                let quit = self.call_one_step(working, &mut sp, &mut offset);
-                if quit != 0 {
-                    coord_array[map_ar[idx]] = sp;
-                    break;
-                }
-                working = sp;
+                prefetch_step(walks[k].pos);
+                k += 1;
             }
         }
+        id
     }
 }
 
@@ -1898,12 +1938,8 @@ mod tests {
     use crate::bwa_mem2::fmi_search::SMEM;
 
     fn reference_and_sa(prefix: &std::path::Path) -> (String, Vec<i64>) {
-        let fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        let mut reference_seq = String::new();
-        fmi.pac2nt(
-            prefix.with_extension("pac").to_str().expect("utf8"),
-            &mut reference_seq,
-        );
+        let pac = prefix.with_extension("pac");
+        let reference_seq = FMI_search::pac2nt(pac.to_str().expect("utf8")).unwrap();
         let mut suffixes: Vec<i64> =
             (0..i64::try_from(reference_seq.len()).expect("len")).collect();
         suffixes.sort_by(|&a, &b| {
@@ -1931,7 +1967,7 @@ mod tests {
 
             let b = super::decode_bwt_base(&fmi.cp_occ, working);
             if b == 4 {
-                return 0;
+                return offset;
             }
             let occ_sp = super::occ(&fmi.cp_occ, &fmi.one_hot_mask_array, working, b);
             working = fmi.count[usize::from(b)] + occ_sp;
@@ -2178,6 +2214,97 @@ mod tests {
         assert_eq!((entries[3].rid, entries[7].rid), (3, 88));
     }
 
+    fn small_index(seq: &[u8]) -> (FMI_search, Vec<u8>) {
+        let fasta = [b">chr1\n", seq, b"\n"].concat();
+        let (bns, pac) = crate::bwa_mem2::bntseq::pack_forward_reference(&fasta[..]).unwrap();
+        FMI_search::from_packed_reference(bns, pac).unwrap()
+    }
+
+    #[test]
+    fn suffix_array_lookups_are_right_everywhere() {
+        let (fmi, reference) = small_index(b"ACGGTTAACCATGCATGGACTTACGATCGGATTACAGATTACACCGTA");
+        let len = reference.len() as i64;
+        let mut suffixes: Vec<_> = (0..=reference.len()).collect();
+        suffixes.sort_by_key(|&pos| &reference[pos..]);
+        let expected: Vec<_> = suffixes.iter().map(|&pos| pos as i64).collect();
+
+        let whole = SMEM {
+            k: 0,
+            s: len + 1,
+            ..Default::default()
+        };
+        let mut coords = Vec::new();
+        let (mut count, mut id) = (0, 0);
+        let max_occ = len as i32 + 1;
+        fmi.get_sa_entries_prefetch(&[whole], &mut coords, &mut count, 1, max_occ, 0, &mut id);
+        assert_eq!(coords[..count as usize], expected);
+        for (pos, &entry) in expected.iter().enumerate() {
+            assert_eq!(fmi.get_sa_entry_compressed(pos as i64, 0), entry);
+        }
+    }
+
+    #[test]
+    fn damaged_indexes_are_errors() {
+        let dir = std::env::temp_dir().join(format!("bwa_mem2_rs_damaged_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("ref").to_str().unwrap().to_string();
+        let seq = b"ACGGTTAACCATGCATGGACTTACGATCGGATTACAGATTACACCGTAGGCATCGATTTAGC";
+        bns_fasta2bntseq(&[b">chr1\n", &seq[..], b"\n"].concat()[..], &prefix, 1).unwrap();
+        FMI_search::ctor(&prefix).build_index().unwrap();
+        let load = || {
+            let mut fmi = FMI_search::ctor(&prefix);
+            fmi.load_index().map(|()| fmi)
+        };
+        assert!(load().unwrap().check_contents().is_ok());
+
+        let path = format!("{prefix}.bwt.2bit.64");
+        let good = fs::read(&path).unwrap();
+        let header = 0..48;
+        let last_block = 48 + (seq.len() * 2 / 64) * 64..48 + (seq.len() * 2 / 64 + 1) * 64;
+        let sentinel = good.len() - 8..good.len();
+        for at in header.chain(last_block).chain(sentinel) {
+            let mut bad = good.clone();
+            bad[at] ^= 0x80;
+            fs::write(&path, bad).unwrap();
+            // A flipped bit of the last block may cancel out only in the unused part.
+            if let Ok(fmi) = load() {
+                assert!(fmi.check_contents().is_err(), "byte {at}");
+            }
+        }
+        fs::write(&path, &good).unwrap();
+        // Entries within the range, but in the wrong order
+        let mut fmi = load().unwrap();
+        fmi.sa_ls_word.reverse();
+        assert!(fmi.check_contents().is_err());
+        let mut fmi = load().unwrap();
+        fmi.sentinel_index ^= 4;
+        assert!(fmi.check_contents().is_err());
+        // Another reference of the same length
+        let mut fmi = load().unwrap();
+        let mut reference = fs::read(format!("{prefix}.0123")).unwrap();
+        fmi.check_reference(&reference).unwrap();
+        reference[70] ^= 1;
+        assert!(fmi.check_reference(&reference).is_err());
+        fmi.base.idx.pac.fill(0);
+        assert!(fmi.check_contents().is_err());
+        for len in [0, 7, 47, good.len() - 1] {
+            fs::write(&path, &good[..len]).unwrap();
+            assert!(load().is_err(), "{len} bytes");
+        }
+        fs::write(&path, &good).unwrap();
+        for suffix in ["ann", "amb", "pac"] {
+            let path = format!("{prefix}.{suffix}");
+            let good = fs::read(&path).unwrap();
+            fs::write(&path, &good[..good.len() / 2]).unwrap();
+            assert!(load().is_err(), "{suffix}");
+            fs::remove_file(&path).unwrap();
+            assert!(load().is_err(), "{suffix}");
+            fs::write(&path, &good).unwrap();
+        }
+        load().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn build_index_creates_expected_marker_file() {
         let mut dir = std::env::temp_dir();
@@ -2192,14 +2319,11 @@ mod tests {
         pac.write_all(&[(0 << 6) | (1 << 4) | (2 << 2) | 3, 0, 0])
             .expect("write pac");
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(
-            fmi.pac_seq_len(dir.join("ref.pac").to_str().expect("utf8")),
-            4
-        );
-        let mut seq = String::new();
-        fmi.pac2nt(dir.join("ref.pac").to_str().expect("utf8"), &mut seq);
+        let pac = fs::read(dir.join("ref.pac")).unwrap();
+        assert_eq!(FMI_search::pac_seq_len(&pac), Some(4));
+        let seq = FMI_search::pac2nt(dir.join("ref.pac").to_str().expect("utf8")).unwrap();
         assert_eq!(seq, "ACGTACGT");
-        assert_eq!(fmi.build_index(), 0);
+        fmi.build_index().unwrap();
         assert!(dir.join("ref.bwt.2bit.64").is_file());
         assert!(dir.join("ref.0123").is_file());
         fs::remove_dir_all(&dir).expect("cleanup");
@@ -2220,14 +2344,15 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
         assert_eq!(l_pac, 10);
 
         let mut built = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(built.build_index(), 0);
+        built.build_index().unwrap();
 
         let mut loaded = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        loaded.load_index();
+        loaded.load_index().unwrap();
 
         assert_eq!(loaded.reference_seq_len, 21);
         assert_eq!(loaded.sentinel_index, built.sentinel_index);
@@ -2260,14 +2385,15 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut built = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(built.build_index(), 0);
+        built.build_index().unwrap();
 
         let (_reference_seq, sa_bwt) = reference_and_sa(&prefix);
         let mut loaded = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        loaded.load_index();
+        loaded.load_index().unwrap();
 
         for (pos, expected) in sa_bwt.iter().enumerate() {
             assert_eq!(
@@ -2303,14 +2429,15 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut built = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(built.build_index(), 0);
+        built.build_index().unwrap();
 
         let (_reference_seq, sa_bwt) = reference_and_sa(&prefix);
         let mut loaded = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        loaded.load_index();
+        loaded.load_index().unwrap();
 
         for (pos, expected) in sa_bwt.iter().enumerate() {
             assert_eq!(
@@ -2338,11 +2465,12 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         for pos in 0..usize::try_from(fmi.reference_seq_len).expect("ref len") {
             let mut working = i64::try_from(pos).expect("pos");
@@ -2380,11 +2508,12 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         let smems = vec![
             SMEM {
@@ -2455,11 +2584,12 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         let positions = vec![0_i64, 1, 2];
         let mut coords = Vec::new();
@@ -2485,11 +2615,12 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         let (reference_seq, sa_bwt) = reference_and_sa(&prefix);
         let bwt = bwt_from_sa(&reference_seq, &sa_bwt);
@@ -2552,11 +2683,12 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         let (reference_seq, sa_bwt) = reference_and_sa(&prefix);
         let bwt = bwt_from_sa(&reference_seq, &sa_bwt);
@@ -2602,11 +2734,12 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         let enc_qdb = vec![0_u8, 1, 2, 3, 0, 1];
         let seqs = vec![bseq1_t {
@@ -2633,6 +2766,7 @@ mod tests {
             2,
             &mut matches,
             &mut total,
+            &mut Vec::new(),
         );
 
         assert_eq!(total, i64::try_from(matches.len()).expect("matches len"));
@@ -2662,11 +2796,12 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         let enc_qdb = vec![0_u8, 1, 2, 3, 0, 1, 3, 3, 0, 0];
         let seqs = vec![
@@ -2729,6 +2864,7 @@ mod tests {
                 2,
                 &mut manual_matches,
                 &mut manual_total,
+                &mut Vec::new(),
             );
             num_active = i32::try_from(tail).expect("tail");
             if num_active <= 0 {
@@ -2757,11 +2893,12 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         let readlength = 6_i32;
         let enc_qdb = vec![0_u8, 1, 2, 3, 0, 1, 3, 3, 0, 0, 0, 0];
@@ -2801,11 +2938,12 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         let readlength = 6_i32;
         let enc_qdb = vec![0_u8, 1, 2, 3, 0, 1, 3, 3, 0, 0, 0, 0];
@@ -2874,11 +3012,12 @@ mod tests {
             Cursor::new(fasta.as_slice()),
             prefix.to_str().expect("utf8"),
             1,
-        );
+        )
+        .unwrap();
 
         let mut fmi = FMI_search::ctor(prefix.to_str().expect("utf8"));
-        assert_eq!(fmi.build_index(), 0);
-        fmi.load_index();
+        fmi.build_index().unwrap();
+        fmi.load_index().unwrap();
 
         let smems = vec![
             SMEM {

@@ -15,8 +15,9 @@ use crate::bwa_mem2::bwamem::{
     mem_mark_primary_se, mem_opt_t, mem_pestat_t, mem_reg2aln, mem_reg2sam, mem_reorder_primary5,
     mem_sort_dedup_patch, nt4_cow, query_string_for_aln,
 };
+use crate::bwa_mem2::bwamem::{MEM_F_ALL, MEM_F_NOPAIRING, MEM_F_NO_MULTI, MEM_F_PRIMARY5};
 use crate::bwa_mem2::bwamem_extra::mem_gen_alt;
-use crate::bwa_mem2::ksw::{ksw_align2, kswr_t, KSW_XBYTE, KSW_XSTART, KSW_XSTOP, KSW_XSUBO};
+use crate::bwa_mem2::ksw::{ksw_align2, kswr_t, stop_at, KSW_XBYTE, KSW_XSTART, KSW_XSUBO};
 use crate::bwa_mem2::kswv::kswv;
 use crate::bwa_mem2::utils::{hash_64, pair64_t};
 
@@ -28,13 +29,22 @@ const MIN_DIR_RATIO: f64 = 0.05;
 const OUTLIER_BOUND: f64 = 2.0;
 const MAPPING_BOUND: f64 = 3.0;
 const MAX_STDDEV: f64 = 4.0;
-const MEM_F_ALL: i32 = 0x8;
-const MEM_F_NOPAIRING: i32 = 0x4;
-const MEM_F_PRIMARY5: i32 = 0x800;
 
 #[inline]
 fn max_matesw_rescue_limit(opt: &mem_opt_t) -> usize {
     opt.max_matesw.max(0) as usize
+}
+
+/// The flags of `ksw_align2` for the rescue of a mate of `l_ms` bases.
+fn rescue_flags(opt: &mem_opt_t, l_ms: i32) -> i32 {
+    let max_score = l_ms * opt.a;
+    // The byte kernels give up at 255 less the largest penalty. Upstream only has the first
+    // condition and loses the best rescues if the mismatch penalty is above 5.
+    let byte = max_score < 250 && max_score + opt.b.max(1) < 255;
+    KSW_XSUBO
+        | KSW_XSTART
+        | if byte { KSW_XBYTE } else { 0 }
+        | (opt.min_seed_len * opt.a).min(0xffff)
 }
 
 fn debug_trace_read(name: Option<&str>) -> bool {
@@ -62,6 +72,13 @@ fn erfc_approx(x: f64) -> f64 {
 #[inline]
 fn raw_mapq(diff: i32, a: i32) -> i32 {
     (6.02 * (diff as f64) / (a as f64) + 0.499) as i32
+}
+
+/// Lower the mapping quality of a pair by the mean share of repeats in its reads.
+///
+/// The shares are added as `f32`, like upstream. With `f64` the result can be off by one.
+fn discount_repeats(q_pe: i32, frac_rep1: f32, frac_rep2: f32) -> i32 {
+    (f64::from(q_pe) * (1.0 - 0.5 * f64::from(frac_rep1 + frac_rep2)) + 0.499) as i32
 }
 
 /// Infer the relative orientation and distance of two mapping positions.
@@ -122,7 +139,9 @@ pub fn mem_pestat(
     n: i32,
     regs: &[mem_alnreg_v],
     pes: &mut [mem_pestat_t; 4],
+    messages: bool,
 ) {
+    let orientation = |d: usize| ["FF", "FR", "RF", "RR"][d];
     *pes = [mem_pestat_t::default(); 4];
     let mut isize: [Vec<u64>; 4] = std::array::from_fn(|_| Vec::new());
 
@@ -149,6 +168,13 @@ pub fn mem_pestat(
         }
     }
 
+    if messages {
+        let [ff, fr, rf, rr] = isize.each_ref().map(Vec::len);
+        eprintln!(
+            "[0000][PE] # candidate unique pairs for (FF, FR, RF, RR): ({ff}, {fr}, {rf}, {rr})"
+        );
+    }
+
     // TODO: this block is nearly identical to the one in bwtsw2_pair.c. It would be better to
     // merge these two (upstream note).
     for d in 0..4 {
@@ -157,6 +183,12 @@ pub fn mem_pestat(
         // skip orientation as there are not enough pairs
         if q.len() < MIN_DIR_CNT {
             r.failed = 1;
+            if messages {
+                eprintln!(
+                    "[0000][PE] skip orientation {} as there are not enough pairs",
+                    orientation(d)
+                );
+            }
             continue;
         }
         q.sort_unstable();
@@ -170,6 +202,16 @@ pub fn mem_pestat(
         let high = (p75 + OUTLIER_BOUND * (p75 - p25) + 0.499) as i32;
         r.low = low;
         r.high = high;
+        if messages {
+            eprintln!(
+                "[0000][PE] analyzing insert size distribution for orientation {}...",
+                orientation(d)
+            );
+            eprintln!("[0000][PE] (25, 50, 75) percentile: ({p25}, {p50}, {p75})");
+            eprintln!(
+                "[0000][PE] low and high boundaries for computing mean and std.dev: ({low}, {high})"
+            );
+        }
 
         let inside: Vec<f64> = q
             .iter()
@@ -177,7 +219,6 @@ pub fn mem_pestat(
             .filter(|&x| x >= r.low as f64 && x <= r.high as f64)
             .collect();
         assert!(!inside.is_empty(), "mem_pestat empty filtered insert set");
-        let _ = p50;
         r.avg = inside.iter().sum::<f64>() / inside.len() as f64;
         r.std = (inside
             .iter()
@@ -199,14 +240,50 @@ pub fn mem_pestat(
         if r.low < 1 {
             r.low = 1;
         }
+        if messages {
+            eprintln!("[0000][PE] mean and std.dev: ({:.2}, {:.2})", r.avg, r.std);
+            eprintln!(
+                "[0000][PE] low and high boundaries for proper pairs: ({}, {})",
+                r.low, r.high
+            );
+        }
     }
 
     let max_pairs = isize.iter().map(Vec::len).max().unwrap_or(0);
     for d in 0..4 {
         if pes[d].failed == 0 && (isize[d].len() as f64) < (max_pairs as f64) * MIN_DIR_RATIO {
             pes[d].failed = 1;
+            if messages {
+                eprintln!("[0000][PE] skip orientation {}", orientation(d));
+            }
         }
     }
+}
+
+/// The insert sizes for a rescue with the hits of read `i` (0 or 1).
+///
+/// `pes` has the orientations as seen from read 1. From read 2, FF is RR and the other way round.
+/// Upstream does not swap them, and searches for read 1 on the wrong side.
+fn insert_sizes_seen_from(pes: &[mem_pestat_t; 4], i: usize) -> [mem_pestat_t; 4] {
+    if i == 0 {
+        *pes
+    } else {
+        [pes[3], pes[1], pes[2], pes[0]]
+    }
+}
+
+/// Restrict the window `rb..re` to the contig and strand of `a`.
+///
+/// Upstream only restricts it to the whole reference here. It then takes the contig at the middle of
+/// the window, and gives up if that is another one, although the mate may be before the end.
+fn clip_to_contig(bns: &bntseq_t, a: &mem_alnreg_t, rb: &mut i64, re: &mut i64) {
+    let ann = &bns.anns[a.rid as usize];
+    let (mut beg, mut end) = (ann.offset, ann.offset + i64::from(ann.len));
+    if a.rb >= bns.l_pac {
+        (beg, end) = ((bns.l_pac << 1) - end, (bns.l_pac << 1) - beg);
+    }
+    *rb = (*rb).max(beg);
+    *re = (*re).min(end);
 }
 
 /// Mate-rescue Smith-Waterman.
@@ -237,6 +314,10 @@ pub fn mem_matesw(
 
     // check which orientation has been found (already produces a consistent pair distance)
     for i in 0..ma.n {
+        // Upstream also takes a hit at the start of the next contig for the mate.
+        if ma.a[i].rid != a.rid {
+            continue;
+        }
         let mut dist = 0_i64;
         let r = mem_infer_dir(l_pac, a.rb, ma.a[i].rb, &mut dist) as usize;
         if dist >= i64::from(pes[r].low) && dist <= i64::from(pes[r].high) {
@@ -270,7 +351,7 @@ pub fn mem_matesw(
                 ms[..l_ms_usize]
                     .iter()
                     .rev()
-                    .map(|&c| unsafe { *RC_LUT.get_unchecked((c as usize).min(7)) }),
+                    .map(|&c| RC_LUT[(c as usize).min(7)]),
             );
             &rev_buf
         } else {
@@ -306,12 +387,7 @@ pub fn mem_matesw(
                 a.rb - i64::from(pes[r].low)
             };
         }
-        if rb < 0 {
-            rb = 0;
-        }
-        if re > (l_pac << 1) {
-            re = l_pac << 1;
-        }
+        clip_to_contig(bns, a, &mut rb, &mut re);
         let mut rid = -1_i32;
         let ref_ok = if rb < re {
             let mid = (rb + re) >> 1;
@@ -332,10 +408,7 @@ pub fn mem_matesw(
 
         // no funny things happening: rid matched and the window is at least seed-long
         if ref_ok && a.rid == rid && re - rb >= i64::from(opt.min_seed_len) {
-            let xtra = KSW_XSUBO
-                | KSW_XSTART
-                | if l_ms * opt.a < 250 { KSW_XBYTE } else { 0 }
-                | (opt.min_seed_len * opt.a);
+            let xtra = rescue_flags(opt, l_ms);
             query_buf.clear();
             query_buf.extend_from_slice(seq);
             let span = (re - rb) as i32;
@@ -379,6 +452,10 @@ pub fn mem_matesw(
                     rb + i64::from(aln.te) + 1
                 };
                 b.score = aln.score;
+                // Upstream leaves these two at 0. Then `mem_reg2aln` uses a band that is too narrow
+                // for an insertion and a deletion in the same mate.
+                b.truesc = aln.score;
+                b.w = opt.w;
                 b.csub = aln.score2;
                 b.secondary = -1;
                 b.seedcov = ((b.re - b.rb).min(i64::from(b.qe - b.qb)) >> 1) as i32;
@@ -425,6 +502,38 @@ fn drain_pe_aln_pools(
         crate::bwa_mem2::bwa::return_md_buf(std::mem::take(&mut g[i].md));
         aa[i].clear();
     }
+}
+
+/// The hits of a read that are used for the rescue of its mate, best first.
+///
+/// Pairs are only made of hits on the primary assembly, so these are compared with the best of them.
+/// Upstream compares them with the best hit of all, and lets hits on ALT contigs use up the limit.
+/// That is kept if no hit on the primary assembly is good enough to be reported.
+fn rescue_anchors<'a>(
+    opt: &'a mem_opt_t,
+    a: &'a mem_alnreg_v,
+) -> impl Iterator<Item = &'a mem_alnreg_t> {
+    let hits = &a.a[..a.n];
+    let best = hits.first().map_or(0, |r| r.score);
+    let best_pri = hits
+        .iter()
+        .find(|r| r.is_alt == 0)
+        .map_or(best, |r| r.score);
+    let mut left = [max_matesw_rescue_limit(opt); 2];
+    hits.iter().filter(move |r| {
+        let alt = r.is_alt != 0;
+        let top = if alt || best_pri < opt.T {
+            best
+        } else {
+            best_pri
+        };
+        let left = &mut left[usize::from(alt)];
+        if r.score < top - opt.pen_unpaired || *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        true
+    })
 }
 
 /// Pair two reads' single-end candidate alignment sets into the best proper pair.
@@ -476,8 +585,16 @@ fn mem_pair_inner(
     // loop through read number: pack each candidate's (rid, fwd-strand pos) into x and
     // (score, idx, strand-of-rb, read-side r) into y
     for r in 0..2_usize {
+        // As in `mem_reg2sam`, hits below `-T` are not reported instead of one on an ALT contig.
+        // Upstream makes pairs of them.
+        let good_alt = a[r].a[n_pri[r] as usize..a[r].n]
+            .iter()
+            .any(|p| p.score >= opt.T && p.secondary < 0);
         for i in 0..(n_pri[r] as usize) {
             let e = &a[r].a[i];
+            if good_alt && e.score < opt.T {
+                continue;
+            }
             // forward position
             let mut x = if e.rb < l_pac {
                 e.rb
@@ -499,12 +616,22 @@ fn mem_pair_inner(
     for i in 0..v.len() {
         // loop through direction: orientation = (read-side r) << 1 | strand-of-rb-of-v[i]
         for r in 0..2_u64 {
-            let dir = ((r << 1) | ((v[i].y >> 1) & 1)) as usize;
+            let strand = (v[i].y >> 1) & 1;
+            let which = ((r << 1) | ((v[i].y & 1) ^ 1)) as usize;
+            // The orientation is that of read 2 as seen from read 1, as in `mem_infer_dir`. If both
+            // are on the same strand, it depends on which of them comes first. Upstream always
+            // takes FF for the forward and RR for the reverse strand.
+            let dir = if r != strand {
+                ((r << 1) | strand) as usize
+            } else if (which as u64 & 1) == strand {
+                0
+            } else {
+                3
+            };
             // invalid orientation
             if pes[dir].failed != 0 {
                 continue;
             }
-            let which = ((r << 1) | ((v[i].y & 1) ^ 1)) as usize;
             // no previous hits in the complementary class
             if y_last[which] < 0 {
                 continue;
@@ -523,7 +650,11 @@ fn mem_pair_inner(
                     continue;
                 }
                 // ns is the dist's z-score against the orientation's fitted Normal
-                let ns = (dist as f64 - pes[dir].avg) / pes[dir].std;
+                let mut ns = (dist as f64 - pes[dir].avg) / pes[dir].std;
+                // If all inserts have the same size, `std` is 0. Upstream then finds no pairs.
+                if ns.is_nan() {
+                    ns = 0.0;
+                }
                 let mut q = ((v[i].y >> 32) + (v[k].y >> 32)) as f64;
                 // .721 = 1/log(4) — converts ln(2*erfc(...)) into log4 units so it scales like a
                 // mapping-quality bit count.
@@ -533,7 +664,8 @@ fn mem_pair_inner(
                 let q_int = (q + 0.499) as i32;
                 let q = q_int.max(0) as u64;
                 let pair_y = ((k as u64) << 32) | (i as u64);
-                let pair_x = (q << 32) | (hash_64(pair_y ^ ((id as u64) << 8)) & 0xffff_ffff);
+                let pair_x =
+                    (q << 32) | (hash_64(pair_y ^ (id.wrapping_shl(8) as u64)) & 0xffff_ffff);
                 u.push(pair64_t {
                     x: pair_x,
                     y: pair_y,
@@ -610,31 +742,19 @@ pub fn mem_sam_pe(
         let mut b0 = Vec::new();
         let mut b1 = Vec::new();
         // b[i] = candidates within pen_unpaired of the best — these are the seeds for mate-SW
-        b0.extend(
-            a[0].a
-                .iter()
-                .take(a[0].n)
-                .filter(|reg| reg.score >= a[0].a[0].score - opt.pen_unpaired)
-                .copied(),
-        );
-        b1.extend(
-            a[1].a
-                .iter()
-                .take(a[1].n)
-                .filter(|reg| reg.score >= a[1].a[0].score - opt.pen_unpaired)
-                .copied(),
-        );
+        b0.extend(rescue_anchors(opt, &a[0]).copied());
+        b1.extend(rescue_anchors(opt, &a[1]).copied());
         let b = [&b0, &b1];
-        let max_matesw = max_matesw_rescue_limit(opt);
         for i in 0..2_usize {
+            let pes = insert_sizes_seen_from(pes, i);
             // Hoist nt4_cow outside the j loop — same mate seq each iter.
             let mate_nt4 = nt4_cow(&s[1 - i]);
-            for j in 0..b[i].len().min(max_matesw) {
+            for j in 0..b[i].len() {
                 let val = mem_matesw(
                     opt,
                     bns,
                     pac,
-                    pes,
+                    &pes,
                     &b[i][j],
                     s[1 - i].l_seq,
                     &mate_nt4,
@@ -745,9 +865,7 @@ pub fn mem_sam_pe(
                     q_pe -= (4.343 * ((n_sub + 1) as f64).ln() + 0.499) as i32;
                 }
                 q_pe = q_pe.clamp(0, 60);
-                q_pe = (q_pe as f64
-                    * (1.0 - 0.5 * (a[0].a[0].frac_rep as f64 + a[1].a[0].frac_rep as f64))
-                    + 0.499) as i32;
+                q_pe = discount_repeats(q_pe, a[0].a[0].frac_rep, a[1].a[0].frac_rep);
 
                 // the following assumes no split hits
                 let mut q_se = [0_i32; 2];
@@ -867,10 +985,11 @@ pub fn mem_sam_pe(
                     h[i].XA = std::mem::take(&mut xa[i][zi]);
                     aa[i].push(std::mem::take(&mut h[i]));
                     // the read has ALT hits
-                    if (n_pri[i] as usize) < a[i].n {
-                        let p = &a[i].a[n_pri[i] as usize];
+                    // Upstream only looks at the first of them, but `mem_reg2sam` at all.
+                    for k in n_pri[i] as usize..a[i].n {
+                        let p = &a[i].a[k];
                         if p.score >= opt.T && p.secondary < 0 && p.is_alt != 0 {
-                            g[i] = mem_reg2aln(
+                            let mut g = mem_reg2aln(
                                 opt,
                                 bns,
                                 pac,
@@ -878,9 +997,15 @@ pub fn mem_sam_pe(
                                 query_string_for_aln(&s[i]).as_ref(),
                                 Some(p),
                             );
-                            g[i].flag |= 0x800 | (0x40 << i) | extra_flag;
-                            g[i].XA = std::mem::take(&mut xa[i][n_pri[i] as usize]);
-                            aa[i].push(std::mem::take(&mut g[i]));
+                            // Upstream ignores `-M` here, but not in `mem_reg2sam`.
+                            let split = if opt.flag & MEM_F_NO_MULTI != 0 {
+                                0x10000
+                            } else {
+                                0x800
+                            };
+                            g.flag |= split | (0x40 << i) | extra_flag;
+                            g.XA = std::mem::take(&mut xa[i][k]);
+                            aa[i].push(g);
                         }
                     }
                 }
@@ -894,6 +1019,9 @@ pub fn mem_sam_pe(
         }
     }
 
+    // The hits that are reported, whose distance decides on flag 0x2. Upstream uses the first hit
+    // for that, even if the one on an ALT contig is reported.
+    let mut top = [0_usize; 2];
     for i in 0..2_usize {
         let mut which = -1_i32;
         if a[i].n > 0 {
@@ -903,6 +1031,7 @@ pub fn mem_sam_pe(
                 which = n_pri[i];
             }
         }
+        top[i] = which.max(0) as usize;
         h[i] = if which >= 0 {
             mem_reg2aln(
                 opt,
@@ -926,7 +1055,7 @@ pub fn mem_sam_pe(
     // if the top hits from the two ends constitute a proper pair, flag it.
     if (opt.flag & MEM_F_NOPAIRING) == 0 && h[0].rid == h[1].rid && h[0].rid >= 0 {
         let mut dist = 0_i64;
-        let d = mem_infer_dir(bns.l_pac, a[0].a[0].rb, a[1].a[0].rb, &mut dist) as usize;
+        let d = mem_infer_dir(bns.l_pac, a[0].a[top[0]].rb, a[1].a[top[1]].rb, &mut dist) as usize;
         if pes[d].failed == 0 && dist >= i64::from(pes[d].low) && dist <= i64::from(pes[d].high) {
             extra_flag |= 2;
         }
@@ -973,7 +1102,6 @@ pub fn mem_sam_pe_batch_pre(
     gcnt: &mut i32,
     maxRefLen: &mut i32,
     maxQerLen: &mut i32,
-    tid: usize,
 ) -> i32 {
     if (opt.flag & 0x20) != 0 {
         return 1;
@@ -982,23 +1110,15 @@ pub fn mem_sam_pe_batch_pre(
         if a[i].n == 0 {
             continue;
         }
-        let min_score = a[i].a[0].score - opt.pen_unpaired;
-        let mut rescue_count = 0_usize;
-        let max_matesw = max_matesw_rescue_limit(opt);
+        let pes = insert_sizes_seen_from(pes, i);
         // Hoist nt4_cow outside the per-reg loop — same mate seq each iter.
         let mate_nt4 = nt4_cow(&s[1 - i]);
-        for reg in a[i].a.iter().take(a[i].n) {
-            if reg.score < min_score {
-                continue;
-            }
-            if rescue_count >= max_matesw {
-                break;
-            }
+        for reg in rescue_anchors(opt, &a[i]) {
             *pcnt = mem_matesw_batch_pre(
                 opt,
                 bns,
                 pac,
-                pes,
+                &pes,
                 reg,
                 s[1 - i].l_seq,
                 &mate_nt4,
@@ -1008,10 +1128,8 @@ pub fn mem_sam_pe_batch_pre(
                 *gcnt,
                 maxRefLen,
                 maxQerLen,
-                tid,
             );
             *gcnt += 4;
-            rescue_count += 1;
         }
     }
     1
@@ -1046,7 +1164,6 @@ pub fn mem_sam_pe_batch(
     aln: &mut [kswr_t],
     maxRefLen: i32,
     maxQerLen: i32,
-    tid: usize,
 ) -> i32 {
     let total = pcnt.max(0) as usize;
     if total == 0 {
@@ -1074,11 +1191,11 @@ pub fn mem_sam_pe_batch(
 
     // Phase 0: forward pass on each size class
     if pcnt8_usize > 0 {
-        let pairs = &mut mmc.seqPairArrayLeft128[tid][..pcnt8_usize];
+        let pairs = &mut mmc.seqPairArrayLeft128[..pcnt8_usize];
         pwsw.get_scores8(
             pairs,
-            &mmc.seqBufLeftRef[tid],
-            &mmc.seqBufLeftQer[tid],
+            &mmc.seqBufLeftRef,
+            &mmc.seqBufLeftQer,
             aln,
             pcnt8_usize as i32,
             1,
@@ -1086,11 +1203,11 @@ pub fn mem_sam_pe_batch(
         );
     }
     if pcnt16_usize > 0 {
-        let pairs = &mut mmc.seqPairArrayLeft128[tid][pcnt8_usize..total];
+        let pairs = &mut mmc.seqPairArrayLeft128[pcnt8_usize..total];
         pwsw.get_scores16(
             pairs,
-            &mmc.seqBufLeftRef[tid],
-            &mmc.seqBufLeftQer[tid],
+            &mmc.seqBufLeftRef,
+            &mmc.seqBufLeftQer,
             aln,
             pcnt16_usize as i32,
             1,
@@ -1110,7 +1227,7 @@ pub fn mem_sam_pe_batch(
                 (pcnt8_usize, pcnt16_usize)
             };
             for i in 0..count {
-                let mut sp = mmc.seqPairArrayLeft128[tid][start + i];
+                let mut sp = mmc.seqPairArrayLeft128[start + i];
                 let ind = sp.regid as usize;
                 let r = aln[ind];
                 let xtra = sp.h0;
@@ -1119,13 +1236,13 @@ pub fn mem_sam_pe_batch(
                 {
                     continue;
                 }
-                sp.h0 = KSW_XSTOP | r.score;
+                sp.h0 = stop_at(r.score);
                 sp.len1 = r.te + 1;
                 sp.len2 = r.qe + 1;
                 let qs_start = sp.idq as usize;
                 let rs_start = sp.idr as usize;
-                revseq(r.qe + 1, &mut mmc.seqBufLeftQer[tid][qs_start..]);
-                revseq(r.te + 1, &mut mmc.seqBufLeftRef[tid][rs_start..]);
+                revseq(r.qe + 1, &mut mmc.seqBufLeftQer[qs_start..]);
+                revseq(r.te + 1, &mut mmc.seqBufLeftRef[rs_start..]);
                 phase1_pairs.push(sp);
                 if class == 0 {
                     pos8 += 1;
@@ -1140,8 +1257,8 @@ pub fn mem_sam_pe_batch(
             let pairs = &mut phase1_pairs[pos8..pos8 + pos16];
             pwsw.get_scores16(
                 pairs,
-                &mmc.seqBufLeftRef[tid],
-                &mmc.seqBufLeftQer[tid],
+                &mmc.seqBufLeftRef,
+                &mmc.seqBufLeftQer,
                 aln,
                 pos16 as i32,
                 1,
@@ -1152,8 +1269,8 @@ pub fn mem_sam_pe_batch(
             let pairs = &mut phase1_pairs[..pos8];
             pwsw.get_scores8(
                 pairs,
-                &mmc.seqBufLeftRef[tid],
-                &mmc.seqBufLeftQer[tid],
+                &mmc.seqBufLeftRef,
+                &mmc.seqBufLeftQer,
                 aln,
                 pos8 as i32,
                 1,
@@ -1184,7 +1301,6 @@ pub fn mem_sam_pe_batch_post(
     myaln: &[kswr_t],
     mmc: &mut mem_cache,
     gcnt: &mut i32,
-    tid: usize,
 ) -> i32 {
     let mut n = 0_i32;
     let mut z = [0_i32; 2];
@@ -1201,20 +1317,8 @@ pub fn mem_sam_pe_batch_post(
         let mut b0 = Vec::new();
         let mut b1 = Vec::new();
         // b[i] = candidates within pen_unpaired of the best — seeds for mate-SW
-        b0.extend(
-            a[0].a
-                .iter()
-                .take(a[0].n)
-                .filter(|reg| reg.score >= a[0].a[0].score - opt.pen_unpaired)
-                .copied(),
-        );
-        b1.extend(
-            a[1].a
-                .iter()
-                .take(a[1].n)
-                .filter(|reg| reg.score >= a[1].a[0].score - opt.pen_unpaired)
-                .copied(),
-        );
+        b0.extend(rescue_anchors(opt, &a[0]).copied());
+        b1.extend(rescue_anchors(opt, &a[1]).copied());
         let b = [&b0, &b1];
         // Reset per-reg .flg before the batched post pass (used by dedup downstream).
         for reg in &mut a[0].a[..a[0].n] {
@@ -1223,22 +1327,22 @@ pub fn mem_sam_pe_batch_post(
         for reg in &mut a[1].a[..a[1].n] {
             reg.flg = 0;
         }
-        let max_matesw = max_matesw_rescue_limit(opt);
         for i in 0..2_usize {
-            for j in 0..b[i].len().min(max_matesw) {
+            let pes = insert_sizes_seen_from(pes, i);
+            for j in 0..b[i].len() {
                 let mate_nt4 = nt4_cow(&s[1 - i]);
                 let val = mem_matesw_batch_post(
                     opt,
                     bns,
                     pac,
-                    pes,
+                    &pes,
                     &b[i][j],
                     s[1 - i].l_seq,
                     &mate_nt4,
                     &mut a[1 - i],
                     myaln,
                     *gcnt,
-                    &mmc.seqPairArrayAux[tid],
+                    &mmc.seqPairArrayAux,
                 );
                 n += val;
                 *gcnt += 4;
@@ -1346,9 +1450,7 @@ pub fn mem_sam_pe_batch_post(
                     q_pe -= (4.343 * ((n_sub + 1) as f64).ln() + 0.499) as i32;
                 }
                 q_pe = q_pe.clamp(0, 60);
-                q_pe = (q_pe as f64
-                    * (1.0 - 0.5 * (a[0].a[0].frac_rep as f64 + a[1].a[0].frac_rep as f64))
-                    + 0.499) as i32;
+                q_pe = discount_repeats(q_pe, a[0].a[0].frac_rep, a[1].a[0].frac_rep);
 
                 // the following assumes no split hits
                 let mut q_se = [0_i32; 2];
@@ -1468,10 +1570,11 @@ pub fn mem_sam_pe_batch_post(
                     h[i].XA = std::mem::take(&mut xa[i][zi]);
                     aa[i].push(std::mem::take(&mut h[i]));
                     // the read has ALT hits
-                    if (n_pri[i] as usize) < a[i].n {
-                        let p = &a[i].a[n_pri[i] as usize];
+                    // Upstream only looks at the first of them, but `mem_reg2sam` at all.
+                    for k in n_pri[i] as usize..a[i].n {
+                        let p = &a[i].a[k];
                         if p.score >= opt.T && p.secondary < 0 && p.is_alt != 0 {
-                            g[i] = mem_reg2aln(
+                            let mut g = mem_reg2aln(
                                 opt,
                                 bns,
                                 pac,
@@ -1479,9 +1582,15 @@ pub fn mem_sam_pe_batch_post(
                                 query_string_for_aln(&s[i]).as_ref(),
                                 Some(p),
                             );
-                            g[i].flag |= 0x800 | (0x40 << i) | extra_flag;
-                            g[i].XA = std::mem::take(&mut xa[i][n_pri[i] as usize]);
-                            aa[i].push(std::mem::take(&mut g[i]));
+                            // Upstream ignores `-M` here, but not in `mem_reg2sam`.
+                            let split = if opt.flag & MEM_F_NO_MULTI != 0 {
+                                0x10000
+                            } else {
+                                0x800
+                            };
+                            g.flag |= split | (0x40 << i) | extra_flag;
+                            g.XA = std::mem::take(&mut xa[i][k]);
+                            aa[i].push(g);
                         }
                     }
                 }
@@ -1495,6 +1604,9 @@ pub fn mem_sam_pe_batch_post(
         }
     }
 
+    // The hits that are reported, whose distance decides on flag 0x2. Upstream uses the first hit
+    // for that, even if the one on an ALT contig is reported.
+    let mut top = [0_usize; 2];
     for i in 0..2_usize {
         let mut which = -1_i32;
         if a[i].n > 0 {
@@ -1504,6 +1616,7 @@ pub fn mem_sam_pe_batch_post(
                 which = n_pri[i];
             }
         }
+        top[i] = which.max(0) as usize;
         h[i] = if which >= 0 {
             mem_reg2aln(
                 opt,
@@ -1527,7 +1640,7 @@ pub fn mem_sam_pe_batch_post(
     // if the top hits from the two ends constitute a proper pair, flag it.
     if (opt.flag & MEM_F_NOPAIRING) == 0 && h[0].rid == h[1].rid && h[0].rid >= 0 {
         let mut dist = 0_i64;
-        let d = mem_infer_dir(bns.l_pac, a[0].a[0].rb, a[1].a[0].rb, &mut dist) as usize;
+        let d = mem_infer_dir(bns.l_pac, a[0].a[top[0]].rb, a[1].a[top[1]].rb, &mut dist) as usize;
         if pes[d].failed == 0 && dist >= i64::from(pes[d].low) && dist <= i64::from(pes[d].high) {
             extra_flag |= 2;
         }
@@ -1577,7 +1690,6 @@ pub fn mem_matesw_batch_pre(
     gcnt: i32,
     maxRefLen: &mut i32,
     maxQerLen: &mut i32,
-    tid: usize,
 ) -> i32 {
     let l_pac = bns.l_pac;
     let mut skip = [0_i32; 4];
@@ -1586,25 +1698,27 @@ pub fn mem_matesw_batch_pre(
     }
     // check which orientation has been found
     for i in 0..ma.n {
+        // Upstream also takes a hit at the start of the next contig for the mate.
+        if ma.a[i].rid != a.rid {
+            continue;
+        }
         let mut dist = 0_i64;
         let r = mem_infer_dir(l_pac, a.rb, ma.a[i].rb, &mut dist) as usize;
         if dist >= i64::from(pes[r].low) && dist <= i64::from(pes[r].high) {
             skip[r] = 1;
         }
     }
-    // consistent pair exist; no need to perform SW — write -1 sentinels into the aux slots so
-    // mem_matesw_batch_post knows to skip this group.
+    // mem_matesw_batch_post skips the directions that keep an id of -1.
+    let gcnt = gcnt as usize;
+    if mmc.seqPairArrayAux.len() < gcnt + 4 {
+        mmc.seqPairArrayAux.resize(gcnt + 4, SeqPair::default());
+    }
+    let gar = &mut mmc.seqPairArrayAux[gcnt..gcnt + 4];
+    for sp in gar.iter_mut() {
+        sp.id = -1;
+    }
+    // consistent pair exist; no need to perform SW
     if skip.iter().copied().sum::<i32>() == 4 {
-        let gcnt_us = gcnt as usize;
-        while mmc.seqPairArrayAux[tid].len() < gcnt_us + 4 {
-            mmc.seqPairArrayAux[tid].push(SeqPair {
-                id: -1,
-                ..Default::default()
-            });
-        }
-        for r in 0..4_usize {
-            mmc.seqPairArrayAux[tid][gcnt_us + r].id = -1;
-        }
         return pcnt;
     }
 
@@ -1613,13 +1727,6 @@ pub fn mem_matesw_batch_pre(
     let mut ref_seq_buf = Vec::new();
     for r in 0..4_usize {
         if skip[r] != 0 {
-            while mmc.seqPairArrayAux[tid].len() < (gcnt as usize + r + 1) {
-                mmc.seqPairArrayAux[tid].push(SeqPair {
-                    id: -1,
-                    ..Default::default()
-                });
-            }
-            mmc.seqPairArrayAux[tid][gcnt as usize + r].id = -1;
             continue;
         }
         // is_rev: whether to reverse complement the mate
@@ -1635,7 +1742,7 @@ pub fn mem_matesw_batch_pre(
                 ms[..l_ms_usize]
                     .iter()
                     .rev()
-                    .map(|&c| unsafe { *RC_LUT.get_unchecked((c as usize).min(7)) }),
+                    .map(|&c| RC_LUT[(c as usize).min(7)]),
             );
             &rev_buf
         } else {
@@ -1671,12 +1778,7 @@ pub fn mem_matesw_batch_pre(
                 a.rb - i64::from(pes[r].low)
             };
         }
-        if rb < 0 {
-            rb = 0;
-        }
-        if re > (l_pac << 1) {
-            re = l_pac << 1;
-        }
+        clip_to_contig(bns, a, &mut rb, &mut re);
         let mut rid = -1_i32;
         let ref_ok = if rb < re {
             let mid = (rb + re) >> 1;
@@ -1697,15 +1799,15 @@ pub fn mem_matesw_batch_pre(
         let ref_seq: Option<&[u8]> = if ref_ok { Some(&ref_seq_buf) } else { None };
         // no funny things happening: rid matched and the window is at least seed-long
         if a.rid == rid && re - rb >= i64::from(opt.min_seed_len) {
-            let xtra = KSW_XSUBO
-                | KSW_XSTART
-                | if l_ms * opt.a < 250 { KSW_XBYTE } else { 0 }
-                | (opt.min_seed_len * opt.a);
+            let xtra = rescue_flags(opt, l_ms);
             let (ref_offset, qer_offset) = if pcnt != 0 {
-                let prev = mmc.seqPairArrayLeft128[tid][(pcnt - 1) as usize];
-                (prev.idr + prev.len1, prev.idq + prev.len2)
+                let prev = mmc.seqPairArrayLeft128[(pcnt - 1) as usize];
+                (
+                    prev.idr + i64::from(prev.len1),
+                    prev.idq + i64::from(prev.len2),
+                )
             } else {
-                (0_i32, 0_i32)
+                (0, 0)
             };
             let len1 = (re - rb) as i32;
             let len2 = l_ms;
@@ -1720,51 +1822,26 @@ pub fn mem_matesw_batch_pre(
                 regid: pcnt,
                 ..Default::default()
             };
-            if mmc.seqPairArrayLeft128.len() <= tid {
-                mmc.seqPairArrayLeft128.resize_with(tid + 1, Vec::new);
-            }
-            if mmc.seqPairArrayRight128.len() <= tid {
-                mmc.seqPairArrayRight128.resize_with(tid + 1, Vec::new);
-            }
-            if mmc.seqPairArrayAux.len() <= tid {
-                mmc.seqPairArrayAux.resize_with(tid + 1, Vec::new);
-            }
-            let gcnt_us = gcnt as usize;
-            while mmc.seqPairArrayAux[tid].len() < gcnt_us + r + 1 {
-                mmc.seqPairArrayAux[tid].push(SeqPair {
-                    id: -1,
-                    ..Default::default()
-                });
-            }
-            mmc.seqPairArrayAux[tid][gcnt_us + r].id = pcnt;
+            gar[r].id = pcnt;
             let ref_start = ref_offset as usize;
             let qer_start = qer_offset as usize;
             let ref_end = ref_start + len1 as usize;
             let qer_end = qer_start + len2 as usize;
-            if mmc.seqBufLeftRef[tid].len() < ref_end {
-                mmc.seqBufLeftRef[tid].resize(ref_end, 0);
+            if mmc.seqBufLeftRef.len() < ref_end {
+                mmc.seqBufLeftRef.resize(ref_end, 0);
             }
-            if mmc.seqBufLeftQer[tid].len() < qer_end {
-                mmc.seqBufLeftQer[tid].resize(qer_end, 0);
+            if mmc.seqBufLeftQer.len() < qer_end {
+                mmc.seqBufLeftQer.resize(qer_end, 0);
             }
-            mmc.seqBufLeftRef[tid][ref_start..ref_end]
-                .copy_from_slice(ref_seq.expect("reference seq"));
-            mmc.seqBufLeftQer[tid][qer_start..qer_end].copy_from_slice(seq);
+            mmc.seqBufLeftRef[ref_start..ref_end].copy_from_slice(ref_seq.expect("reference seq"));
+            mmc.seqBufLeftQer[qer_start..qer_end].copy_from_slice(seq);
             let sp_index = pcnt as usize;
-            if mmc.seqPairArrayLeft128[tid].len() <= sp_index {
-                mmc.seqPairArrayLeft128[tid].resize(sp_index + 1, SeqPair::default());
+            if mmc.seqPairArrayLeft128.len() <= sp_index {
+                mmc.seqPairArrayLeft128
+                    .resize(sp_index + 1, SeqPair::default());
             }
-            mmc.seqPairArrayLeft128[tid][sp_index] = sp;
+            mmc.seqPairArrayLeft128[sp_index] = sp;
             pcnt += 1;
-        } else {
-            let gcnt_us = gcnt as usize;
-            while mmc.seqPairArrayAux[tid].len() < gcnt_us + r + 1 {
-                mmc.seqPairArrayAux[tid].push(SeqPair {
-                    id: -1,
-                    ..Default::default()
-                });
-            }
-            mmc.seqPairArrayAux[tid][gcnt_us + r].id = -1;
         }
     }
     pcnt
@@ -1797,6 +1874,10 @@ pub fn mem_matesw_batch_post(
     }
     // check which orientation has been found
     for i in 0..ma.n {
+        // Upstream also takes a hit at the start of the next contig for the mate.
+        if ma.a[i].rid != a.rid {
+            continue;
+        }
         let mut dist = 0_i64;
         let r = mem_infer_dir(l_pac, a.rb, ma.a[i].rb, &mut dist) as usize;
         if dist >= i64::from(pes[r].low) && dist <= i64::from(pes[r].high) {
@@ -1835,7 +1916,7 @@ pub fn mem_matesw_batch_post(
                 ms[..l_ms_usize]
                     .iter()
                     .rev()
-                    .map(|&c| unsafe { *RC_LUT.get_unchecked((c as usize).min(7)) }),
+                    .map(|&c| RC_LUT[(c as usize).min(7)]),
             );
             &rev_buf
         } else {
@@ -1870,12 +1951,7 @@ pub fn mem_matesw_batch_post(
                 a.rb - i64::from(pes[r].low)
             };
         }
-        if rb < 0 {
-            rb = 0;
-        }
-        if re > (l_pac << 1) {
-            re = l_pac << 1;
-        }
+        clip_to_contig(bns, a, &mut rb, &mut re);
         let mut rid = -1_i32;
         let ref_ok = if rb < re {
             let mid = (rb + re) >> 1;
@@ -1895,10 +1971,7 @@ pub fn mem_matesw_batch_post(
         };
         // no funny things happening: rid matched and the window is at least seed-long
         if a.rid == rid && re - rb >= i64::from(opt.min_seed_len) {
-            let xtra = KSW_XSUBO
-                | KSW_XSTART
-                | if l_ms * opt.a < 250 { KSW_XBYTE } else { 0 }
-                | (opt.min_seed_len * opt.a);
+            let xtra = rescue_flags(opt, l_ms);
             // Re-routing: encountered -ve index for gcnt+r — fall back to ksw_align2 here.
             let index = gar.get(gcnt as usize + r).map(|sp| sp.id).unwrap_or(-1);
             let aln = if index < 0 {
@@ -1948,6 +2021,9 @@ pub fn mem_matesw_batch_post(
                         rb + i64::from(aln.te) + 1
                     },
                     score: aln.score,
+                    // see `mem_matesw`
+                    truesc: aln.score,
+                    w: opt.w,
                     csub: aln.score2,
                     secondary: -1,
                     seedcov: (((if is_rev != 0 {
@@ -2020,6 +2096,15 @@ mod tests {
             pac[i >> 2] |= base << shift;
         }
         pac
+    }
+
+    #[test]
+    fn repeat_shares_are_added_in_single_precision() {
+        // Upstream's results. In double precision they are 48 and 41.
+        assert_eq!(super::discount_repeats(51, 1.0 / 500.0, 48.0 / 500.0), 49);
+        assert_eq!(super::discount_repeats(47, 1.0 / 250.0, 23.0 / 100.0), 42);
+        assert_eq!(super::discount_repeats(60, 0.0, 0.0), 60);
+        assert_eq!(super::discount_repeats(60, 1.0, 1.0), 0);
     }
 
     #[test]
@@ -2117,7 +2202,7 @@ mod tests {
             regs.push(right);
         }
         let mut pes = [mem_pestat_t::default(); 4];
-        mem_pestat(&opt, 1_000, regs.len() as i32, &regs, &mut pes);
+        mem_pestat(&opt, 1_000, regs.len() as i32, &regs, &mut pes, false);
         assert_eq!(pes[0].failed, 0);
         assert!(pes[0].low >= 1);
         assert!(pes[0].high >= pes[0].low);
@@ -2330,6 +2415,73 @@ mod tests {
         assert_eq!(z, [0, 0]);
         assert!(sub >= 0);
         assert!(n_sub >= 0);
+    }
+
+    /// The weak hit is at the best distance, but only the other one can be reported.
+    #[test]
+    fn mem_pair_leaves_out_weak_hits_of_reads_with_a_hit_on_an_alt_contig() {
+        let opt = mem_opt_init();
+        let ann = |offset, is_alt| bntann1_t {
+            offset,
+            len: 1000,
+            is_alt,
+            ..Default::default()
+        };
+        let bns = bntseq_t {
+            l_pac: 2000,
+            n_seqs: 2,
+            anns: vec![ann(0, 0), ann(1000, 1)],
+            ..Default::default()
+        };
+        let mut pes = [mem_pestat_t {
+            failed: 1,
+            ..Default::default()
+        }; 4];
+        pes[1] = mem_pestat_t {
+            low: 1,
+            high: 500,
+            failed: 0,
+            avg: 300.0,
+            std: 30.0,
+        };
+        let hit = |rid, rb, score| mem_alnreg_t {
+            rid,
+            rb,
+            score,
+            is_alt: rid as u32,
+            secondary: -1,
+            ..Default::default()
+        };
+        // Position 500 of the first contig on the reverse strand is 3499.
+        let mate = vec![hit(0, 3499, 100)];
+        let regs = |hits: Vec<mem_alnreg_t>| {
+            [hits, mate.clone()].map(|a| mem_alnreg_v {
+                n: a.len(),
+                m: a.len(),
+                a,
+            })
+        };
+        let pair = |hits| {
+            let (mut sub, mut n_sub, mut z) = (0, 0, [-1; 2]);
+            let regs = &mut regs(hits);
+            let n = &[2, 1];
+            mem_pair(
+                &opt,
+                &bns,
+                &[],
+                &pes,
+                regs,
+                1,
+                &mut sub,
+                &mut n_sub,
+                &mut z,
+                n,
+            );
+            z
+        };
+        let (good, weak) = (hit(0, 90, opt.T), hit(0, 200, opt.T - 1));
+        assert_eq!(pair(vec![good, weak]), [1, 0]);
+        assert_eq!(pair(vec![good, weak, hit(1, 1500, 100)]), [0, 0]);
     }
 
     #[test]
@@ -2676,16 +2828,13 @@ mod tests {
         let mut batch_s = [s0, s1];
         let mut batch_a = [a0, a1];
         let mut mmc = mem_cache {
-            seqPairArrayAux: vec![Vec::new()],
-            seqPairArrayLeft128: vec![Vec::new()],
-            seqPairArrayRight128: vec![Vec::new()],
-            wsize: vec![0],
-            wsize_buf_ref: vec![0],
-            wsize_buf_qer: vec![0],
-            seqBufLeftRef: vec![Vec::new()],
-            seqBufRightRef: vec![Vec::new()],
-            seqBufLeftQer: vec![Vec::new()],
-            seqBufRightQer: vec![Vec::new()],
+            seqPairArrayAux: Vec::new(),
+            seqPairArrayLeft128: Vec::new(),
+            seqPairArrayRight128: Vec::new(),
+            seqBufLeftRef: Vec::new(),
+            seqBufRightRef: Vec::new(),
+            seqBufLeftQer: Vec::new(),
+            seqBufRightQer: Vec::new(),
             ..Default::default()
         };
         let mut pcnt = 0_i32;
@@ -2705,19 +2854,9 @@ mod tests {
             &mut gcnt,
             &mut max_ref_len,
             &mut max_qer_len,
-            0,
         );
         let mut aln = vec![kswr_t::default(); usize::try_from(pcnt.max(1)).expect("pcnt")];
-        mem_sam_pe_batch(
-            &opt,
-            &mut mmc,
-            pcnt,
-            0,
-            &mut aln,
-            max_ref_len,
-            max_qer_len,
-            0,
-        );
+        mem_sam_pe_batch(&opt, &mut mmc, pcnt, 0, &mut aln, max_ref_len, max_qer_len);
         gcnt = 0;
         mem_sam_pe_batch_post(
             &opt,
@@ -2730,7 +2869,6 @@ mod tests {
             &aln,
             &mut mmc,
             &mut gcnt,
-            0,
         );
 
         assert_eq!(batch_s[0].sam, scalar_s[0].sam);
@@ -2741,7 +2879,7 @@ mod tests {
     fn mem_sam_pe_batch_phase1_trims_reference_to_forward_te() {
         let opt = (*mem_opt_init()).clone();
         let mut mmc = mem_cache {
-            seqPairArrayLeft128: vec![vec![SeqPair {
+            seqPairArrayLeft128: vec![SeqPair {
                 idr: 0,
                 idq: 0,
                 id: 0,
@@ -2750,14 +2888,14 @@ mod tests {
                 h0: KSW_XSTART,
                 regid: 0,
                 ..Default::default()
-            }]],
-            seqBufLeftRef: vec![vec![0, 1, 2, 3, 3, 2, 1, 0]],
-            seqBufLeftQer: vec![vec![0, 1, 2, 3]],
+            }],
+            seqBufLeftRef: vec![0, 1, 2, 3, 3, 2, 1, 0],
+            seqBufLeftQer: vec![0, 1, 2, 3],
             ..Default::default()
         };
         let mut aln = vec![kswr_t::default(); 1];
 
-        mem_sam_pe_batch(&opt, &mut mmc, 1, 1, &mut aln, 8, 4, 0);
+        mem_sam_pe_batch(&opt, &mut mmc, 1, 1, &mut aln, 8, 4);
 
         assert_eq!(aln[0].score, 4);
         assert_eq!(aln[0].te, 3);
@@ -2789,10 +2927,11 @@ mod tests {
         let pac = pack_seq(&ref_seq);
         let pes = [
             mem_pestat_t {
-                low: 1,
+                // The given hits are 5 apart, so that a rescue is tried.
+                low: 6,
                 high: 8,
                 failed: 0,
-                avg: 4.0,
+                avg: 7.0,
                 std: 1.0,
             },
             mem_pestat_t {
@@ -2862,16 +3001,13 @@ mod tests {
         let mut batch_s = [s0, s1];
         let mut batch_a = [a0, a1];
         let mut mmc = mem_cache {
-            seqPairArrayAux: vec![vec![SeqPair::default(); 128]],
-            seqPairArrayLeft128: vec![vec![SeqPair::default(); 128]],
-            seqPairArrayRight128: vec![vec![SeqPair::default(); 128]],
-            wsize: vec![128],
-            wsize_buf_ref: vec![1024],
-            wsize_buf_qer: vec![1024],
-            seqBufLeftRef: vec![vec![0; 1024]],
-            seqBufRightRef: vec![vec![0; 1024]],
-            seqBufLeftQer: vec![vec![0; 1024]],
-            seqBufRightQer: vec![vec![0; 1024]],
+            seqPairArrayAux: vec![SeqPair::default(); 128],
+            seqPairArrayLeft128: vec![SeqPair::default(); 128],
+            seqPairArrayRight128: vec![SeqPair::default(); 128],
+            seqBufLeftRef: vec![0; 1024],
+            seqBufRightRef: vec![0; 1024],
+            seqBufLeftQer: vec![0; 1024],
+            seqBufRightQer: vec![0; 1024],
             ..Default::default()
         };
         let mut pcnt = 0_i32;
@@ -2891,21 +3027,11 @@ mod tests {
             &mut gcnt,
             &mut max_ref_len,
             &mut max_qer_len,
-            0,
         );
         assert!(pcnt > 0);
-        assert!(mmc.seqPairArrayLeft128[0][0].len1 > 0);
+        assert!(mmc.seqPairArrayLeft128[0].len1 > 0);
         let mut aln = vec![kswr_t::default(); usize::try_from(pcnt.max(1)).expect("pcnt")];
-        mem_sam_pe_batch(
-            &opt,
-            &mut mmc,
-            pcnt,
-            0,
-            &mut aln,
-            max_ref_len,
-            max_qer_len,
-            0,
-        );
+        mem_sam_pe_batch(&opt, &mut mmc, pcnt, 0, &mut aln, max_ref_len, max_qer_len);
         assert!(aln
             .iter()
             .take(usize::try_from(pcnt).expect("pcnt"))
@@ -2922,7 +3048,6 @@ mod tests {
             &aln,
             &mut mmc,
             &mut gcnt,
-            0,
         );
 
         assert_eq!(batch_s[0].sam, scalar_s[0].sam);

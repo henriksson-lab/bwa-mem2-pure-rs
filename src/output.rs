@@ -1,3 +1,5 @@
+//! Where [`write_sam_for_pairs`](crate::mem_api::MemAligner::write_sam_for_pairs) writes to.
+
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::{Mutex, PoisonError};
@@ -8,7 +10,9 @@ pub enum OutputStream {
     Stderr,
 }
 
+/// A sink for lines of text.
 pub trait RunOutput: Send + Sync {
+    /// Write one line. The line end is not part of `args`.
     fn write(&self, stream: OutputStream, args: fmt::Arguments<'_>) -> io::Result<()>;
 
     fn stdout(&self, args: fmt::Arguments<'_>) -> io::Result<()> {
@@ -20,6 +24,7 @@ pub trait RunOutput: Send + Sync {
     }
 }
 
+/// The streams of this process.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StdioOutput;
 
@@ -40,6 +45,7 @@ impl RunOutput for StdioOutput {
     }
 }
 
+/// Both streams go into one writer, such as a `Vec<u8>` or a file.
 pub struct SharedWriterOutput<W> {
     writer: Mutex<W>,
     label_streams: bool,
@@ -53,6 +59,7 @@ impl<W> SharedWriterOutput<W> {
         }
     }
 
+    /// Lines start with `[stdout] ` or `[stderr] `.
     pub fn with_stream_labels(writer: W) -> Self {
         Self {
             writer: Mutex::new(writer),
@@ -80,14 +87,6 @@ impl<W: Write + Send> RunOutput for SharedWriterOutput<W> {
         writer.write_fmt(args)?;
         writer.write_all(b"\n")
     }
-}
-
-pub fn out(output: &dyn RunOutput, args: fmt::Arguments<'_>) {
-    let _ = output.stdout(args);
-}
-
-pub fn err(output: &dyn RunOutput, args: fmt::Arguments<'_>) {
-    let _ = output.stderr(args);
 }
 
 #[cfg(test)]
