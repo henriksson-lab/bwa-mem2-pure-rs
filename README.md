@@ -70,7 +70,8 @@ The `-` input still means stdin, matching upstream behavior. Local `.gz` FASTQ
 and FASTA inputs are detected and decompressed directly. Remote `http://` and
 `https://` inputs are downloaded with Rust code rather than external `curl` or
 `wget`. A server that stops sending without closing the connection makes the run
-wait. `ftp://` inputs are not supported.
+wait. `ftp://` inputs are not supported. The program always has this support.
+Library users turn it on with the feature `remote`, which needs a C compiler.
 
 The optional `mimalloc` feature can improve sustained alignment throughput, but
 the system allocator starts substantially faster for multi-gigabase references

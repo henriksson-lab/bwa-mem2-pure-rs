@@ -18,9 +18,10 @@
   | `write_sam_for_pairs` | `write_sam_paired` |
 
 - The program needs the feature `cli`:
-  `cargo build --release --features cli`. The feature `remote`, on by default,
-  reads `http://` and `https://` inputs. Without it there is no HTTP or TLS
-  code.
+  `cargo build --release --features cli`.
+- The library reads `http://` and `https://` inputs only with the feature
+  `remote`. The program always has it. Without `remote` no dependency needs a C
+  compiler, except for the optional mimalloc.
 - Commands as input (`'< gzip -dc reads.fq.gz'`) and `ftp://` are not
   supported. Use a pipe and `-` instead.
 - Rust 1.89 or later is needed.

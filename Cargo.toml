@@ -57,7 +57,8 @@ ureq = { version = "3.3", optional = true }
 
 [features]
 cli = ["dep:clap", "remote"]
-default = ["remote"]
+default = []
+# Read http:// and https:// inputs. The TLS library has C code, so a C compiler is needed.
 remote = ["dep:ureq"]
 mimalloc = ["dep:mimalloc"]
 # Check the whole contents of an index when it is loaded, not only its sizes and totals.
