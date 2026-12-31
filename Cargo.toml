@@ -12,6 +12,7 @@ keywords = ["bioinformatics", "alignment", "bwa", "sequencing"]
 categories = ["science"]
 include = [
     "/Cargo.toml",
+    "/CHANGELOG.md",
     "/README.md",
     "/DEVIATIONS.md",
     "/LICENSE",
