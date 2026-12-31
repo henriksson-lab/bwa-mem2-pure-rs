@@ -6,8 +6,7 @@ use crate::bwa_mem2::bntseq::{bntseq_t, pack_forward_reference};
 use crate::bwa_mem2::bwa::{bseq1_t, bwa_fill_scmat};
 use crate::bwa_mem2::bwamem::{mem_opt_init, mem_pestat_t, with_current_rayon_pool, worker_t};
 use crate::bwa_mem2::fastmap::{
-    apply_intra_contig_scores, fr_insert_stats, insert_stats, ktp_data_t, load_reference_genome,
-    process_batch,
+    apply_intra_contig_scores, fr_insert_stats, insert_stats, load_reference_genome,
 };
 use crate::bwa_mem2::fmi_search::FMI_search;
 use crate::error::{Error, Result};
@@ -31,8 +30,22 @@ fn path_str(path: &Path) -> Result<&str> {
     })
 }
 
+/// One unpaired read. The name must be nonempty and contain no blanks or control characters.
+pub struct SingleRead<'a> {
+    pub name: &'a str,
+    /// Bases as letters. Bases outside ACGTacgt count as N.
+    pub seq: &'a [u8],
+    /// Phred+33 quality characters, one per base.
+    pub qual: &'a [u8],
+}
+
+enum Batch<'a> {
+    Single(&'a [SingleRead<'a>]),
+    Paired(&'a [PairedRead<'a>]),
+}
+
 /// Two reads of the same fragment, as they are in the FASTQ files.
-pub struct MemReadPair<'a> {
+pub struct PairedRead<'a> {
     /// The name, usually without `/1` or `/2`. It must not be empty, and must not
     /// contain blanks or control characters.
     pub name: &'a str,
@@ -115,7 +128,9 @@ impl MemAlignedRead {
     }
 }
 
-/// Aligns read pairs against one reference. The index is in memory.
+/// Aligns single reads and read pairs against one in-memory index.
+/// Calls can alternate between modes. As in the CLI, tie breaking depends on
+/// the number of reads processed by previous calls.
 pub struct MemAligner {
     opt: mem_opt_t,
     worker: worker_t,
@@ -176,7 +191,7 @@ impl MemAligner {
             .build()
     }
 
-    /// Build a paired-end aligner from a buffered FASTA source without writing index files.
+    /// Build an aligner from a buffered FASTA source without writing index files.
     ///
     /// The FASTA must not be compressed. There are no ALT contigs.
     pub fn from_fasta(reference: impl BufRead, threads: usize) -> Result<Self> {
@@ -209,7 +224,6 @@ impl MemAligner {
     ) -> Result<Self> {
         let mut opt = *mem_opt_init();
         opt.n_threads = i32::try_from(threads.max(1)).unwrap_or(i32::MAX);
-        opt.flag |= MEM_F_PE;
         opt.validate()?;
         let worker = worker_t {
             fmi: Some(fmi),
@@ -231,6 +245,7 @@ impl MemAligner {
     }
 
     /// The options for the next batches, which fail if a value is out of range.
+    /// The method called determines pairing regardless of MEM_F_PE and MEM_F_SMARTPE.
     pub fn opt_mut(&mut self) -> &mut mem_opt_t {
         &mut self.opt
     }
@@ -290,75 +305,76 @@ impl MemAligner {
         Ok(out)
     }
 
-    /// Align the pairs as one batch and return SAM text, with one element for every read.
-    /// An element can contain several records.
-    ///
-    /// The insert size is estimated from the batch, see [`Self::set_insert_size`]. As in the CLI,
-    /// the choice among equally good hits depends on how many reads were aligned before.
-    pub fn align_pairs(&mut self, pairs: &[MemReadPair<'_>]) -> Result<Vec<String>> {
-        if pairs.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let seqs = prepare_pairs(pairs)?;
-        let n = seqs.len() as i32;
-        let mut batch = ktp_data_t {
-            n_seqs: n,
-            seqs,
-            sam_lines: Vec::new(),
-        };
-        if let Some(pool) = self.rayon_pool.clone() {
-            pool.install(|| {
-                with_current_rayon_pool(|| {
-                    process_batch(
-                        &mut batch,
-                        &mut self.opt,
-                        self.n_processed,
-                        self.insert_size.as_ref(),
-                        &mut self.worker,
-                    )
-                })
-            })?;
-        } else {
-            process_batch(
-                &mut batch,
-                &mut self.opt,
-                self.n_processed,
-                self.insert_size.as_ref(),
-                &mut self.worker,
-            )?;
-        }
-        self.n_processed += i64::from(n);
-
-        Ok(batch.sam_lines)
+    /// Align one single-end batch. Each string contains all SAM records for one input read.
+    pub fn align_single(&mut self, reads: &[SingleRead<'_>]) -> Result<Vec<String>> {
+        self.sam(Batch::Single(reads))
     }
 
-    /// Return the aligned reads in input order without constructing SAM text.
-    /// Each hit includes the core fields for pileup. SAM auxiliary tags are omitted.
-    pub fn align_pairs_records(
+    /// Align one paired-end batch. Each pair produces two strings in mate order.
+    /// Each string can contain several SAM records. See [`Self::set_insert_size`].
+    pub fn align_paired(&mut self, pairs: &[PairedRead<'_>]) -> Result<Vec<String>> {
+        self.sam(Batch::Paired(pairs))
+    }
+
+    /// Return single-end hits in input order without SAM text or auxiliary tags.
+    pub fn align_single_records(
         &mut self,
-        pairs: &[MemReadPair<'_>],
+        reads: &[SingleRead<'_>],
     ) -> Result<Vec<MemAlignedRead>> {
+        self.records(Batch::Single(reads))
+    }
+
+    /// Return both mates in input order without SAM text or auxiliary tags.
+    pub fn align_paired_records(
+        &mut self,
+        pairs: &[PairedRead<'_>],
+    ) -> Result<Vec<MemAlignedRead>> {
+        self.records(Batch::Paired(pairs))
+    }
+
+    fn sam(&mut self, batch: Batch<'_>) -> Result<Vec<String>> {
+        Ok(self
+            .run(batch, false)?
+            .into_iter()
+            .map(|read| read.sam.expect("SAM for each read").into_string())
+            .collect())
+    }
+
+    fn records(&mut self, batch: Batch<'_>) -> Result<Vec<MemAlignedRead>> {
+        Ok(self
+            .run(batch, true)?
+            .into_iter()
+            .map(|read| MemAlignedRead { read })
+            .collect())
+    }
+
+    fn run(&mut self, batch: Batch<'_>, typed: bool) -> Result<Vec<bseq1_t>> {
         use crate::bwa_mem2::bwamem::mem_process_seqs;
-        if pairs.is_empty() {
-            return Ok(Vec::new());
+        let mut opt = self.opt.clone();
+        opt.flag &= !(MEM_F_PE | MEM_F_SMARTPE);
+        let (mut seqs, insert_size) = match batch {
+            Batch::Single(reads) => (prepare_single(reads)?, None),
+            Batch::Paired(pairs) => {
+                opt.flag |= MEM_F_PE;
+                (prepare_pairs(pairs)?, self.insert_size.as_ref())
+            }
+        };
+        if seqs.is_empty() {
+            return Ok(seqs);
         }
-        let mut seqs = prepare_pairs(pairs)?;
-        for read in &mut seqs {
-            read.alignments = Some(Box::default());
+        if typed {
+            for read in &mut seqs {
+                read.alignments = Some(Box::default());
+            }
         }
         let n = seqs.len() as i32;
-        let mut opt = self.opt.clone();
-        if opt.flag & MEM_F_SMARTPE != 0 {
-            opt.flag |= MEM_F_PE;
-        }
         let mut process = || {
             mem_process_seqs(
                 &mut opt,
                 self.n_processed,
                 n,
                 &mut seqs,
-                self.insert_size.as_ref(),
+                insert_size,
                 &mut self.worker,
             )
         };
@@ -368,48 +384,82 @@ impl MemAligner {
             process()?;
         }
         self.n_processed += i64::from(n);
-        Ok(seqs
-            .into_iter()
-            .map(|read| MemAlignedRead { read })
-            .collect())
+        Ok(seqs)
     }
 
-    /// Pass the SAM records of every read to `sink`, in input order, once the batch is aligned.
-    ///
-    /// Not part of upstream.
-    pub fn align_pairs_into<F>(&mut self, pairs: &[MemReadPair<'_>], mut sink: F) -> Result<()>
+    /// Pass all SAM records for each single read to the sink in input order.
+    pub fn align_single_into<F>(&mut self, reads: &[SingleRead<'_>], mut sink: F) -> Result<()>
     where
         F: FnMut(&str) -> Result<()>,
     {
-        self.align_pairs_into_indexed(pairs, |_pair_index, line| sink(line))
+        self.align_single_into_indexed(reads, |_, line| sink(line))
     }
 
-    /// Like [`Self::align_pairs_into`], with the index of the pair, so that callers can keep
-    /// metadata out of the read names.
-    pub fn align_pairs_into_indexed<F>(
+    /// Like [`Self::align_single_into`], with the zero-based input read index.
+    pub fn align_single_into_indexed<F>(
         &mut self,
-        pairs: &[MemReadPair<'_>],
+        reads: &[SingleRead<'_>],
         mut sink: F,
     ) -> Result<()>
     where
         F: FnMut(usize, &str) -> Result<()>,
     {
-        for (read_index, line) in self.align_pairs(pairs)?.into_iter().enumerate() {
+        for (index, line) in self.align_single(reads)?.into_iter().enumerate() {
+            sink(index, &line)?;
+        }
+        Ok(())
+    }
+
+    /// Write a complete single-end SAM file. For multiple batches, write
+    /// [`Self::sam_header`] once and use [`Self::align_single_into`].
+    pub fn write_sam_single(
+        &mut self,
+        reads: &[SingleRead<'_>],
+        output: &dyn RunOutput,
+    ) -> Result<()> {
+        self.write_sam(Batch::Single(reads), output)
+    }
+
+    /// Pass the SAM records of every read to `sink`, in input order, once the batch is aligned.
+    ///
+    /// Not part of upstream.
+    pub fn align_paired_into<F>(&mut self, pairs: &[PairedRead<'_>], mut sink: F) -> Result<()>
+    where
+        F: FnMut(&str) -> Result<()>,
+    {
+        self.align_paired_into_indexed(pairs, |_pair_index, line| sink(line))
+    }
+
+    /// Like [`Self::align_paired_into`], with the index of the pair, so that callers can keep
+    /// metadata out of the read names.
+    pub fn align_paired_into_indexed<F>(
+        &mut self,
+        pairs: &[PairedRead<'_>],
+        mut sink: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, &str) -> Result<()>,
+    {
+        for (read_index, line) in self.align_paired(pairs)?.into_iter().enumerate() {
             sink(read_index / 2, &line)?;
         }
         Ok(())
     }
 
     /// Write a complete SAM file for one batch. For several batches, write
-    /// [`Self::sam_header`] once and use [`Self::align_pairs_into`].
-    pub fn write_sam_for_pairs(
+    /// [`Self::sam_header`] once and use [`Self::align_paired_into`].
+    pub fn write_sam_paired(
         &mut self,
-        pairs: &[MemReadPair<'_>],
+        pairs: &[PairedRead<'_>],
         output: &dyn RunOutput,
     ) -> Result<()> {
+        self.write_sam(Batch::Paired(pairs), output)
+    }
+
+    fn write_sam(&mut self, batch: Batch<'_>, output: &dyn RunOutput) -> Result<()> {
         // Nothing is written if the options or the reads are unusable.
         let header = self.sam_header()?;
-        let records = self.align_pairs(pairs)?;
+        let records = self.sam(batch)?;
         for line in header.lines() {
             output
                 .stdout(format_args!("{line}"))
@@ -433,7 +483,18 @@ impl MemAligner {
     }
 }
 
-fn prepare_pairs(pairs: &[MemReadPair<'_>]) -> Result<Vec<bseq1_t>> {
+fn prepare_single(reads: &[SingleRead<'_>]) -> Result<Vec<bseq1_t>> {
+    if reads.len() > i32::MAX as usize {
+        return Err(Error::InvalidReads("too many reads in a batch".into()));
+    }
+    reads
+        .iter()
+        .enumerate()
+        .map(|(i, read)| make_bseq(i as i32, read.name, read.seq, read.qual))
+        .collect()
+}
+
+fn prepare_pairs(pairs: &[PairedRead<'_>]) -> Result<Vec<bseq1_t>> {
     if pairs.len() > i32::MAX as usize / 2 {
         return Err(Error::InvalidReads("too many reads in a batch".into()));
     }
@@ -474,7 +535,7 @@ fn make_bseq(id: i32, name: &str, seq: &[u8], qual: &[u8]) -> Result<bseq1_t> {
 mod tests {
     use super::MemAligner;
     use super::MemAlignerBuilder;
-    use super::MemReadPair;
+    use super::{PairedRead, SingleRead};
     use crate::bwa_mem2::bntseq::bns_fasta2bntseq;
     use crate::bwa_mem2::bwamem::mem_pestat_t;
     use crate::bwa_mem2::fastmap::insert_stats;
@@ -569,7 +630,6 @@ mod tests {
             .expect("load generated index");
         {
             let opt = aligner.opt_mut();
-            opt.flag &= !super::MEM_F_PE;
             opt.min_seed_len = 2;
             opt.split_factor = 1.5;
             opt.split_width = 10;
@@ -582,7 +642,7 @@ mod tests {
         let names: Vec<String> = (0..20).map(|i| format!("read-lib-{i}")).collect();
         for i in 0..20 {
             let start = 10 + i * 9;
-            pairs.push(MemReadPair {
+            pairs.push(PairedRead {
                 name: names[i].as_str(),
                 r1: reference[start..start + 60].as_bytes(),
                 q1: qual,
@@ -593,7 +653,7 @@ mod tests {
         let output = SharedWriterOutput::with_stream_labels(Vec::new());
 
         aligner
-            .write_sam_for_pairs(&pairs, &output)
+            .write_sam_paired(&pairs, &output)
             .expect("write SAM");
 
         let text = String::from_utf8(output.into_inner().unwrap()).unwrap();
@@ -634,18 +694,20 @@ mod tests {
         assert_eq!(bns.ambs, disk.bns().ambs);
         assert!(bns.fp_pac.is_none());
         let quality = [b'I'; 75];
-        let pairs = [MemReadPair {
+        let pairs = [PairedRead {
             name: "pair",
             r1: &reference.as_bytes()[250..325],
             q1: &quality,
             r2: &reference.as_bytes()[410..485],
             q2: &quality,
         }];
-        let alignments = memory.align_pairs(&pairs).expect("align with memory index");
+        let alignments = memory
+            .align_paired(&pairs)
+            .expect("align with memory index");
         assert!(alignments.iter().any(|sam| sam.contains("\tchr1\t")));
         assert_eq!(
             alignments,
-            disk.align_pairs(&pairs).expect("align with file index")
+            disk.align_paired(&pairs).expect("align with file index")
         );
         drop(disk);
         fs::remove_dir_all(dir).expect("remove index files");
@@ -659,7 +721,7 @@ mod tests {
 
     #[cfg(feature = "cli")]
     #[test]
-    fn mem_aligner_matches_stock_fastmap_process_for_paired_batch() {
+    fn mem_aligner_matches_cli_for_paired_and_single_batches() {
         let dir = unique_temp_dir("bwa_mem2_rs_mem_api_parity");
         fs::create_dir_all(&dir).expect("create temp dir");
         let prefix = dir.join("ref");
@@ -704,7 +766,7 @@ mod tests {
                     std::str::from_utf8(qual).expect("qual utf8")
                 )
                 .expect("write reads2");
-                pairs.push(MemReadPair {
+                pairs.push(PairedRead {
                     name: names[i].as_str(),
                     r1,
                     q1: qual,
@@ -751,13 +813,31 @@ mod tests {
             opt.T = 1;
         }
         let embedded_body = aligner
-            .align_pairs(&pairs)
+            .align_paired(&pairs)
             .expect("align pairs")
             .into_iter()
             .map(|line| line.trim_end_matches('\n').to_owned())
             .collect::<Vec<_>>();
 
         assert_eq!(embedded_body, stock_body);
+
+        // Run the same first mates as independent reads with the same CLI options.
+        assert_eq!(main_mem(&argv[..argv.len() - 1]), 0);
+        let stock_single: String = fs::read_to_string(&out)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with('@'))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let reads: Vec<_> = pairs
+            .iter()
+            .map(|p| SingleRead {
+                name: p.name,
+                seq: p.r1,
+                qual: p.q1,
+            })
+            .collect();
+        assert_eq!(aligner.align_single(&reads).unwrap().concat(), stock_single);
         fs::remove_dir_all(dir).expect("remove temp dir");
     }
 
@@ -793,14 +873,14 @@ mod tests {
             .collect();
         let quality: Vec<_> = (0..80).map(|i| 33 + i % 45).collect();
         let pairs = [
-            MemReadPair {
+            PairedRead {
                 name: "mapped",
                 r1: &reference.as_bytes()[100..180],
                 r2: &reverse,
                 q1: &quality,
                 q2: &quality,
             },
-            MemReadPair {
+            PairedRead {
                 name: "mate-unmapped",
                 r1: &reference.as_bytes()[100..180],
                 r2: &[b'N'; 80],
@@ -808,8 +888,8 @@ mod tests {
                 q2: &quality,
             },
         ];
-        let sam = sam_aligner.align_pairs(&pairs).unwrap();
-        let typed = typed_aligner.align_pairs_records(&pairs).unwrap();
+        let sam = sam_aligner.align_paired(&pairs).unwrap();
+        let typed = typed_aligner.align_paired_records(&pairs).unwrap();
         assert_eq!(typed.len(), sam.len());
         let mut bases = Vec::new();
         let mut qualities = Vec::new();
@@ -886,8 +966,96 @@ mod tests {
         (reference, aligner)
     }
 
-    fn pair<'a>(name: &'a str, r1: &'a [u8], r2: &'a [u8], q: &'a [u8]) -> MemReadPair<'a> {
-        MemReadPair {
+    #[test]
+    fn single_outputs_match_across_modes_and_formats() {
+        let (reference, mut aligner) = small_aligner();
+        let forward = &reference.as_bytes()[700..800];
+        let reverse = reverse_complement(&reference.as_bytes()[900..1000]);
+        let qual = &[b'I'; 100];
+        let reads = [
+            SingleRead {
+                name: "same",
+                seq: forward,
+                qual,
+            },
+            SingleRead {
+                name: "same",
+                seq: &reverse,
+                qual,
+            },
+            SingleRead {
+                name: "unmapped",
+                seq: &[b'N'; 100],
+                qual,
+            },
+        ];
+        aligner.set_insert_size(Some((300., 20.))).unwrap();
+        aligner.opt_mut().flag |= super::MEM_F_PE | super::MEM_F_SMARTPE;
+        let sam = aligner.align_single(&reads).unwrap();
+        assert_eq!(sam.len(), 3);
+        assert!(sam[0].starts_with("same\t0\tchr1\t701\t"));
+        assert!(sam[1].starts_with("same\t16\tchr1\t901\t"));
+        assert!(sam[2].starts_with("unmapped\t4\t*\t0\t"));
+        aligner.opt_mut().flag = 0;
+        let paired = aligner
+            .align_paired(&[pair("p", forward, &reverse, qual)])
+            .unwrap();
+        assert_eq!(fields(&paired[0]).0, 99);
+        assert_eq!(fields(&paired[1]).0, 147);
+        let records = aligner.align_single_records(&reads).unwrap();
+        assert_eq!(records.len(), reads.len());
+        for (i, record) in records.iter().enumerate() {
+            assert_eq!(record.name(), reads[i].name);
+            let hit = &record.alignments()[0];
+            let (flags, start, mapq, _) = fields(&sam[i]);
+            assert_eq!((hit.flags, hit.start, hit.mapq), (flags, start, mapq));
+            assert_eq!(hit.mate_reference, None);
+        }
+        let mut indexed = Vec::new();
+        aligner
+            .align_single_into_indexed(&reads, |i, line| {
+                indexed.push((i, line.to_owned()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(indexed, sam.iter().cloned().enumerate().collect::<Vec<_>>());
+        let mut lines = String::new();
+        aligner
+            .align_single_into(&reads[..1], |line| {
+                lines.push_str(line);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(lines, sam[0]);
+        let output = SharedWriterOutput::new(Vec::new());
+        aligner.write_sam_single(&reads, &output).unwrap();
+        assert_eq!(
+            output.into_inner().unwrap(),
+            (aligner.sam_header().unwrap() + &sam.concat()).as_bytes()
+        );
+    }
+
+    #[test]
+    fn single_batches_validate_before_output() {
+        let (_, mut aligner) = small_aligner();
+        assert!(aligner.align_single(&[]).unwrap().is_empty());
+        assert!(aligner.align_single_records(&[]).unwrap().is_empty());
+        let bad = [SingleRead {
+            name: "r",
+            seq: b"AC",
+            qual: b"I",
+        }];
+        let output = SharedWriterOutput::new(Vec::new());
+        assert!(matches!(
+            aligner.write_sam_single(&bad, &output),
+            Err(Error::InvalidReads(_))
+        ));
+        assert!(output.into_inner().unwrap().is_empty());
+        assert!(aligner.align_single_records(&bad).is_err());
+    }
+
+    fn pair<'a>(name: &'a str, r1: &'a [u8], r2: &'a [u8], q: &'a [u8]) -> PairedRead<'a> {
+        PairedRead {
             name,
             r1,
             q1: &q[..r1.len()],
@@ -902,7 +1070,7 @@ mod tests {
         let (reference, mut aligner) = small_aligner();
         let read = &reference.as_bytes()[700..800];
         let sam = aligner
-            .align_pairs(&[pair("r", read, &[b'N'; 100], &[b'I'; 100])])
+            .align_paired(&[pair("r", read, &[b'N'; 100], &[b'I'; 100])])
             .unwrap();
         assert!(
             sam[0].starts_with("r\t73\tchr1\t701\t60\t100M\t"),
@@ -926,7 +1094,7 @@ mod tests {
             read.extend_from_slice(&reference[16..42]);
             let qual = vec![b'I'; read.len()];
             let sam = aligner
-                .align_pairs(&[pair("r", &read, &[b'N'; 50], &qual)])
+                .align_paired(&[pair("r", &read, &[b'N'; 50], &qual)])
                 .unwrap();
             assert!(sam[0].contains("M2D"), "{junk}: {}", sam[0]);
         }
@@ -940,7 +1108,7 @@ mod tests {
         aligner.opt_mut().e_ins = 5;
         let read = [&reference[1000..1090], &reference[1115..1175]].concat();
         let sam = aligner
-            .align_pairs(&[pair("r", &read, &[b'N'; 50], &[b'I'; 150])])
+            .align_paired(&[pair("r", &read, &[b'N'; 50], &[b'I'; 150])])
             .unwrap();
         assert!(sam[0].contains("\t90M25D60M\t"), "{sam:?}");
     }
@@ -953,13 +1121,13 @@ mod tests {
             .map(|&b| b"TGCA"[b"ACGT".iter().position(|&x| x == b).unwrap()])
             .collect();
         let pairs = [pair("r", &reference[700..800], &mate, &[b'I'; 100])];
-        assert!(aligner.align_pairs(&pairs).unwrap()[0].starts_with("r\t97\t"));
+        assert!(aligner.align_paired(&pairs).unwrap()[0].starts_with("r\t97\t"));
         aligner.set_insert_size(Some((300.0, 30.0))).unwrap();
-        assert!(aligner.align_pairs(&pairs).unwrap()[0].starts_with("r\t99\t"));
-        let records = aligner.align_pairs_records(&pairs).unwrap();
+        assert!(aligner.align_paired(&pairs).unwrap()[0].starts_with("r\t99\t"));
+        let records = aligner.align_paired_records(&pairs).unwrap();
         assert_eq!(records[1].alignments()[0].flags, 147);
         aligner.set_insert_size(None).unwrap();
-        assert!(aligner.align_pairs(&pairs).unwrap()[0].starts_with("r\t97\t"));
+        assert!(aligner.align_paired(&pairs).unwrap()[0].starts_with("r\t97\t"));
         for bad in [
             (0.0, 1.0),
             (300.0, -1.0),
@@ -971,7 +1139,7 @@ mod tests {
 
         // An empty read has no empty column, and the header has the read group.
         let sam = aligner
-            .align_pairs(&[pair("r", b"", &mate, &[b'I'; 100])])
+            .align_paired(&[pair("r", b"", &mate, &[b'I'; 100])])
             .unwrap();
         assert_eq!(sam[0].split('\t').nth(9), Some("*"), "{sam:?}");
         aligner.opt_mut().rg_id = "g1".into();
@@ -981,7 +1149,7 @@ mod tests {
         aligner.opt_mut().rg_id.clear();
         let output = SharedWriterOutput::new(Vec::new());
         let bad = [pair("a b", &mate, &mate, &[b'I'; 100])];
-        assert!(aligner.write_sam_for_pairs(&bad, &output).is_err());
+        assert!(aligner.write_sam_paired(&bad, &output).is_err());
         assert!(output.into_inner().unwrap().is_empty());
     }
 
@@ -1005,7 +1173,7 @@ mod tests {
         }
         aligner.set_insert_size(Some((400.0, 50.0))).unwrap();
         let sam = aligner
-            .align_pairs(&[pair("r", &reference[700..850], &mate, &[b'I'; 150])])
+            .align_paired(&[pair("r", &reference[700..850], &mate, &[b'I'; 150])])
             .unwrap();
         let cigar = sam[1].split('\t').nth(5).unwrap();
         assert!(cigar.contains("8I") && cigar.contains("8D"), "{sam:?}");
@@ -1023,7 +1191,7 @@ mod tests {
         aligner.opt_mut().pen_clip5 = 30;
         aligner.opt_mut().pen_clip3 = 30;
         let sam = aligner
-            .align_pairs(&[pair("r", &read, &[b'N'; 100], &[b'I'; 300])])
+            .align_paired(&[pair("r", &read, &[b'N'; 100], &[b'I'; 300])])
             .unwrap();
         // The gaps can move by some bases.
         let cigar = fields(&sam[0]).3;
@@ -1073,7 +1241,7 @@ mod tests {
                 [without_seeds(read1), read2]
             };
             let sam = aligner
-                .align_pairs(&[pair("r", &pairs[0], &pairs[1], &[b'I'; 150])])
+                .align_paired(&[pair("r", &pairs[0], &pairs[1], &[b'I'; 150])])
                 .unwrap();
             assert_eq!(fields(&sam[0]).1, start + 1, "{sam:?}");
             assert_eq!(fields(&sam[1]).1, start + 151, "{sam:?}");
@@ -1122,7 +1290,7 @@ mod tests {
             let pairs: Vec<_> = (reads.iter())
                 .map(|[r1, r2]| pair("r", r1, r2, &quality))
                 .collect();
-            for sam in aligner.align_pairs(&pairs).unwrap() {
+            for sam in aligner.align_paired(&pairs).unwrap() {
                 let (flag, _, _, cigar) = fields(&sam);
                 assert_eq!(flag & 0xf, 3, "{sam}");
                 // The last base can be a mismatch.
@@ -1156,7 +1324,7 @@ mod tests {
             // The number of the read decides between equal hits if the mate does not.
             for _ in 0..10 {
                 let sam = aligner
-                    .align_pairs(&[pair("r", &read1, &read2, &[b'I'; 100])])
+                    .align_paired(&[pair("r", &read1, &read2, &[b'I'; 100])])
                     .unwrap();
                 let (flag, start, quality, _) = fields(&sam[repeat]);
                 assert_eq!((flag & 0xf, start), (3, 3001), "{sam:?}");
@@ -1189,7 +1357,7 @@ mod tests {
         with_copy.replace_range(200..300, &read);
         let quality = |alt: &str| {
             let reads = [pair("r", read.as_bytes(), &[b'N'; 100], &[b'I'; 100])];
-            let sam = alt_aligner(&chr, alt).align_pairs(&reads).unwrap();
+            let sam = alt_aligner(&chr, alt).align_paired(&reads).unwrap();
             let (_, start, quality, _) = fields(&sam[0]);
             assert_eq!(start, 1001, "{sam:?}");
             quality
@@ -1217,7 +1385,7 @@ mod tests {
         with_copy.replace_range(205..206, other(&read[5..6]));
         let align = |alt: &str| {
             let reads = [pair("r", read.as_bytes(), &[b'N'; 100], &[b'I'; 100])];
-            let sam = alt_aligner(&chr, alt).align_pairs(&reads).unwrap();
+            let sam = alt_aligner(&chr, alt).align_paired(&reads).unwrap();
             let suboptimal = sam[0].split_once("XS:i:").unwrap().1;
             let suboptimal = suboptimal.split(['\t', '\n']).next().unwrap().to_string();
             (fields(&sam[0]), suboptimal)
@@ -1243,7 +1411,7 @@ mod tests {
         aligner.set_insert_size(Some((300.0, 30.0))).unwrap();
         let read2 = reverse_complement(&region[200..]);
         let sam = aligner
-            .align_pairs(&[pair("r", &region[..100], &read2, &[b'I'; 100])])
+            .align_paired(&[pair("r", &region[..100], &read2, &[b'I'; 100])])
             .unwrap();
         assert!(sam[0].starts_with("r\t99\tchr\t"), "{sam:?}");
         assert!(sam[1].starts_with("r\t147\tchr\t"), "{sam:?}");
@@ -1262,7 +1430,7 @@ mod tests {
         aligner.set_insert_size(Some((300.0, 30.0))).unwrap();
         let read2 = reverse_complement(&alt.as_bytes()[1200..1300]);
         let sam = aligner
-            .align_pairs(&[pair("r", &alt.as_bytes()[1000..1100], &read2, &[b'I'; 100])])
+            .align_paired(&[pair("r", &alt.as_bytes()[1000..1100], &read2, &[b'I'; 100])])
             .unwrap();
         assert!(sam[0].starts_with("r\t99\talt\t1001\t"), "{sam:?}");
         assert!(sam[1].starts_with("r\t147\talt\t1201\t"), "{sam:?}");
@@ -1277,7 +1445,7 @@ mod tests {
         let mate = reverse_complement(&reference.as_bytes()[1150..1300]);
         let output = SharedWriterOutput::with_stream_labels(Vec::new());
         aligner
-            .write_sam_for_pairs(&[pair("r", split.as_bytes(), &mate, &[b'I'; 150])], &output)
+            .write_sam_paired(&[pair("r", split.as_bytes(), &mate, &[b'I'; 150])], &output)
             .unwrap();
         let text = String::from_utf8(output.into_inner().unwrap()).unwrap();
         assert_eq!(text.lines().filter(|l| l.contains("\tSA:Z:")).count(), 2);
@@ -1299,7 +1467,7 @@ mod tests {
         let mut aligner = alt_aligner(&chr, &alt);
         aligner.set_insert_size(Some((300.0, 30.0))).unwrap();
         let reads = [pair("r", read1.as_bytes(), &read2, &[b'I'; 150])];
-        let sam = aligner.align_pairs(&reads).unwrap();
+        let sam = aligner.align_paired(&reads).unwrap();
         // The base before the second part happens to be the same as in the read.
         assert!(sam[0].contains("\talt\t1500\t"), "{sam:?}");
         assert!(sam[0].contains("SA:Z:alt,1500,"), "{sam:?}");
@@ -1318,7 +1486,7 @@ mod tests {
         let read1 = &one.as_bytes()[2600..2700];
         let read2 = reverse_complement(&mate);
         let sam = aligner
-            .align_pairs(&[pair("r", read1, &read2, &[b'I'; 100])])
+            .align_paired(&[pair("r", read1, &read2, &[b'I'; 100])])
             .unwrap();
         assert!(!sam[1].contains("XS:i:0"), "{sam:?}");
     }
@@ -1338,7 +1506,7 @@ mod tests {
         let read1 = &alt.as_bytes()[500..600];
         let read2 = reverse_complement(&alt.as_bytes()[700..800]);
         let sam = aligner
-            .align_pairs(&[pair("r", read1, &read2, &[b'I'; 100])])
+            .align_paired(&[pair("r", read1, &read2, &[b'I'; 100])])
             .unwrap()
             .concat();
         let flags: Vec<u16> = sam.lines().map(|line| fields(line).0).collect();
@@ -1358,7 +1526,7 @@ mod tests {
         let mut aligner = alt_aligner(&chr, alt);
         aligner.set_insert_size(Some((300.0, 30.0))).unwrap();
         let sam = aligner
-            .align_pairs(&[pair("r", read1, &read2, &[b'I'; 100])])
+            .align_paired(&[pair("r", read1, &read2, &[b'I'; 100])])
             .unwrap();
         assert_eq!(fields(&sam[0]).0, 99, "{sam:?}");
         assert_eq!(fields(&sam[1]).0, 147, "{sam:?}");
@@ -1370,36 +1538,36 @@ mod tests {
         let read = &reference.as_bytes()[700..800];
         let good = [b'I'; 100];
         for name in ["", "a b", "a\tb", "a\nb", "a\0"] {
-            let result = aligner.align_pairs(&[pair(name, read, read, &good)]);
+            let result = aligner.align_paired(&[pair(name, read, read, &good)]);
             assert!(matches!(result, Err(Error::InvalidReads(_))), "{name:?}");
         }
         for byte in [b'\n', b' ', 0x7f, 0xc3] {
             let mut qual = good;
             qual[50] = byte;
             assert!(aligner
-                .align_pairs(&[pair("r", read, read, &qual)])
+                .align_paired(&[pair("r", read, read, &qual)])
                 .is_err());
         }
         let mut short = pair("r", read, read, &good);
         short.q1 = &good[..99];
-        assert!(aligner.align_pairs(&[short]).is_err());
+        assert!(aligner.align_paired(&[short]).is_err());
         let long = vec![b'A'; 40_000];
         assert!(aligner
-            .align_pairs(&[pair("r", &long, read, &long)])
+            .align_paired(&[pair("r", &long, read, &long)])
             .is_err());
 
         // Odd reads are fine, and the aligner is still usable.
         let odd: [&[u8]; 5] = [b"", b"A", &[b'N'; 100], &[0xff; 100], &[1; 100]];
         for r1 in odd {
             for r2 in odd {
-                let sam = aligner.align_pairs(&[pair("r", r1, r2, &good)]).unwrap();
+                let sam = aligner.align_paired(&[pair("r", r1, r2, &good)]).unwrap();
                 assert!(sam
                     .iter()
                     .all(|line| line.split('\t').count() >= 11 && line.ends_with('\n')));
             }
         }
         let sam = aligner
-            .align_pairs(&[pair("r", read, read, &good)])
+            .align_paired(&[pair("r", read, read, &good)])
             .unwrap();
         assert!(sam[0].contains("\tchr1\t701\t"));
     }
@@ -1429,12 +1597,12 @@ mod tests {
         let good = aligner.opt().clone();
         for (i, change) in changes.iter().enumerate() {
             change(aligner.opt_mut());
-            let result = aligner.align_pairs(&pairs);
+            let result = aligner.align_paired(&pairs);
             assert!(matches!(result, Err(Error::InvalidOption(_))), "{i}");
-            assert!(aligner.align_pairs_records(&pairs).is_err(), "{i}");
+            assert!(aligner.align_paired_records(&pairs).is_err(), "{i}");
             *aligner.opt_mut() = good.clone();
         }
-        aligner.align_pairs(&pairs).unwrap();
+        aligner.align_paired(&pairs).unwrap();
     }
 
     #[test]
@@ -1444,8 +1612,8 @@ mod tests {
         one.opt_mut().rg_id = "one".into();
         let read = &reference.as_bytes()[700..800];
         let pairs = [pair("r", read, read, &[b'I'; 100])];
-        assert!(one.align_pairs(&pairs).unwrap()[0].contains("\tRG:Z:one"));
-        assert!(!two.align_pairs(&pairs).unwrap()[0].contains("RG:Z"));
+        assert!(one.align_paired(&pairs).unwrap()[0].contains("\tRG:Z:one"));
+        assert!(!two.align_paired(&pairs).unwrap()[0].contains("RG:Z"));
     }
 
     #[test]
@@ -1456,7 +1624,7 @@ mod tests {
             &reference.as_bytes()[900..960],
         );
         let reads = aligner
-            .align_pairs_records(&[pair("r", long, short, &[b'I'; 100])])
+            .align_paired_records(&[pair("r", long, short, &[b'I'; 100])])
             .unwrap();
         let (mut bases, mut quals) = (vec![0], vec![0]);
         reads[1].write_read(&reads[0].alignments()[0], &mut bases, &mut quals);

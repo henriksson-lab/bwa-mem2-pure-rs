@@ -1,7 +1,7 @@
 use std::env;
 use std::path::PathBuf;
 
-use bwa_mem2_pure_rs::mem_api::{MemAligner, MemReadPair};
+use bwa_mem2_pure_rs::mem_api::{MemAligner, PairedRead, SingleRead};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let index_prefix = env::args_os()
@@ -11,7 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut aligner = MemAligner::builder(&index_prefix).threads(2).build()?;
 
-    let pairs = [MemReadPair {
+    let pairs = [PairedRead {
         name: "example-read-1",
         r1: b"ACGTACGTACGTACGTACGTACGTACGTACGT",
         q1: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
@@ -19,8 +19,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         q2: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
     }];
 
+    let read = SingleRead {
+        name: "unpaired",
+        seq: b"ACGTACGTACGTACGTACGTACGTACGTACGT",
+        qual: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+    };
     print!("{}", aligner.sam_header()?);
-    aligner.align_pairs_into_indexed(&pairs, |pair_index, sam_record| {
+    for sam in aligner.align_single(&[read])? {
+        print!("{sam}");
+    }
+    aligner.align_paired_into_indexed(&pairs, |pair_index, sam_record| {
         let _input_pair = &pairs[pair_index];
         print!("{sam_record}");
         Ok(())

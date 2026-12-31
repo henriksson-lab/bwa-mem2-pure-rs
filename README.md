@@ -82,28 +82,45 @@ profiling --features cli --bin bwa-mem2-rs` (output at `target/profiling/bwa-mem
 
 ## Library Usage
 
-Add the crate to your `Cargo.toml`:
+This checkout changes the 0.3 API. Replace `MemReadPair` with `PairedRead`,
+`align_pairs*` with `align_paired*`, and `write_sam_for_pairs` with `write_sam_paired`.
+To use this API from a neighboring project, point Cargo at your checkout.
 
 ```toml
 [dependencies]
-bwa-mem2-pure-rs = "0.3"
+bwa-mem2-pure-rs = { path = "../bwa-mem2-rs" }
 ```
 
 Use `MemAligner::from_fasta` with a buffered FASTA source to build the reference
 index in memory. Apply `set_intra_contig_preset` for the CLI's `-x intractg`
 scoring and use `batch_bases` to match its default paired-end batch size.
 
-Use `align_pairs_records` to consume core alignment fields without generating
+The same `MemAligner` can alternate between single-end and paired-end batches.
+The method selects the mode. Use a one-element slice for one read.
+
+| Input or operation | Single-end | Paired-end |
+| --- | --- | --- |
+| Input element | `SingleRead` | `PairedRead` |
+| SAM strings | `align_single` | `align_paired` |
+| Structured records | `align_single_records` | `align_paired_records` |
+| SAM callback | `align_single_into` | `align_paired_into` |
+| Indexed callback | `align_single_into_indexed` | `align_paired_into_indexed` |
+| SAM with header | `write_sam_single` | `write_sam_paired` |
+
+Each result or callback corresponds to one read in input order. Both mates
+share the same zero-based pair index in the indexed callback.
+
+Use the structured methods to consume core alignment fields without generating
 SAM text. Each result owns its read and hits. `write_read` decodes the aligned
 bases and numeric quality scores into reusable buffers. Use the SAM methods
 when you need auxiliary tags.
 
-Load an existing `bwa-mem2` index once, then align paired reads in batches:
+Load an existing `bwa-mem2` index once, then align a single read and a pair.
 
 ```rust
 use std::path::Path;
 
-use bwa_mem2_pure_rs::mem_api::{MemAligner, MemReadPair};
+use bwa_mem2_pure_rs::mem_api::{MemAligner, PairedRead, SingleRead};
 use bwa_mem2_pure_rs::output::SharedWriterOutput;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -112,7 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .threads(2)
         .build()?;
 
-    let pairs = vec![MemReadPair {
+    let pairs = vec![PairedRead {
         name: "read-1",
         r1: b"ACGTACGTACGT",
         q1: b"FFFFFFFFFFFF",
@@ -120,14 +137,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         q2: b"FFFFFFFFFFFF",
     }];
 
+    let read = SingleRead {
+        name: "unpaired",
+        seq: b"ACGTACGTACGTACGTACGTACGTACGTACGT",
+        qual: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+    };
     print!("{}", aligner.sam_header()?);
-    for sam_record in aligner.align_pairs(&pairs)? {
+    for sam in aligner.align_single(&[read])? {
+        print!("{sam}");
+    }
+    for sam_record in aligner.align_paired(&pairs)? {
         print!("{sam_record}");
     }
 
     // Or capture output instead of writing to process stdout/stderr.
     let captured = SharedWriterOutput::with_stream_labels(Vec::new());
-    aligner.write_sam_for_pairs(&pairs, &captured)?;
+    aligner.write_sam_paired(&pairs, &captured)?;
     let captured_text = String::from_utf8(captured.into_inner().unwrap()).unwrap();
     assert!(captured_text.contains("[stdout] @SQ"));
 

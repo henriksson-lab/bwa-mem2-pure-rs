@@ -7,7 +7,7 @@
 
 //! Rust translation of the [bwa-mem2](https://github.com/bwa-mem2/bwa-mem2) short-read aligner.
 //!
-//! [`mem_api::MemAligner`] aligns read pairs in memory. The fastest vector instructions that the
+//! [`mem_api::MemAligner`] aligns single reads and read pairs in memory. The fastest vector instructions that the
 //! CPU has are picked at run time. The translated functions themselves are not public.
 
 /// Like `eprintln!` of the standard library, which panics if stderr cannot be written to. A full

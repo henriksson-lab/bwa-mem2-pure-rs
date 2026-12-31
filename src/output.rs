@@ -1,4 +1,4 @@
-//! Where [`write_sam_for_pairs`](crate::mem_api::MemAligner::write_sam_for_pairs) writes to.
+//! Output destinations for [single-end](crate::mem_api::MemAligner::write_sam_single) and [paired-end](crate::mem_api::MemAligner::write_sam_paired) SAM.
 
 use std::fmt;
 use std::io::{self, Write};
