@@ -35,7 +35,7 @@ pub struct SingleRead<'a> {
     pub name: &'a str,
     /// Bases as letters. Bases outside ACGTacgt count as N.
     pub seq: &'a [u8],
-    /// Phred+33 quality characters, one per base.
+    /// Phred+33 quality characters, one per base, or empty if unknown, as for FASTA.
     pub qual: &'a [u8],
 }
 
@@ -51,7 +51,7 @@ pub struct PairedRead<'a> {
     pub name: &'a str,
     /// Bases of the first read as letters. Others than `ACGT` and `acgt` count as `N`.
     pub r1: &'a [u8],
-    /// Its qualities as characters (Phred+33), one for each base.
+    /// Its qualities as characters (Phred+33), one for each base, or empty if unknown.
     pub q1: &'a [u8],
     /// Bases of the second read.
     pub r2: &'a [u8],
@@ -515,7 +515,7 @@ fn make_bseq(id: i32, name: &str, seq: &[u8], qual: &[u8]) -> Result<bseq1_t> {
             "{name:?} cannot be used as a read name"
         )));
     }
-    if seq.len() != qual.len() {
+    if !qual.is_empty() && seq.len() != qual.len() {
         return Err(Error::InvalidReads(format!(
             "read `{name}` has {} bases but {} qualities",
             seq.len(),
@@ -1033,6 +1033,25 @@ mod tests {
             output.into_inner().unwrap(),
             (aligner.sam_header().unwrap() + &sam.concat()).as_bytes()
         );
+    }
+
+    #[test]
+    fn reads_may_lack_qualities() {
+        let (reference, mut aligner) = small_aligner();
+        let seq = &reference.as_bytes()[700..800];
+        let read = |qual| SingleRead {
+            name: "r",
+            seq,
+            qual,
+        };
+        let with = aligner.align_single(&[read(&[b'I'; 100])]).unwrap();
+        let without = aligner.align_single(&[read(b"")]).unwrap();
+        assert_eq!(without[0], with[0].replace(&"I".repeat(100), "*"));
+        let hits = aligner.align_single_records(&[read(b"")]).unwrap();
+        let (mut bases, mut qualities) = (Vec::new(), Vec::new());
+        hits[0].write_read(&hits[0].alignments()[0], &mut bases, &mut qualities);
+        assert_eq!(bases, seq);
+        assert!(qualities.is_empty());
     }
 
     #[test]
