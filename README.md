@@ -83,13 +83,12 @@ profiling --features cli --bin bwa-mem2-rs` (output at `target/profiling/bwa-mem
 
 ## Library Usage
 
-This checkout changes the 0.3 API. Replace `MemReadPair` with `PairedRead`,
-`align_pairs*` with `align_paired*`, and `write_sam_for_pairs` with `write_sam_paired`.
-To use this API from a neighboring project, point Cargo at your checkout.
+Add the crate to your `Cargo.toml`. [CHANGELOG.md](CHANGELOG.md) lists what to change
+when coming from 0.2.
 
 ```toml
 [dependencies]
-bwa-mem2-pure-rs = { path = "../bwa-mem2-rs" }
+bwa-mem2-pure-rs = "0.3"
 ```
 
 Use `MemAligner::from_fasta` with a buffered FASTA source to build the reference
