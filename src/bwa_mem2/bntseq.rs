@@ -1070,7 +1070,7 @@ ACNN
 ",
         );
         kseq_read(&mut rec).unwrap();
-        let mut rng_state: u64 = (((bns.seed as u32) as u64) << 16) | 0x330e_u64;
+        let mut rng_state: u64 = ((bns.seed as u64) << 16) | 0x330e_u64;
         add1(&rec, &mut bns, &mut pac, &mut m_pac, &mut rng_state).unwrap();
         assert_eq!(bns.n_seqs, 1);
         assert_eq!(bns.anns[0].name, "chr1");

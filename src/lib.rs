@@ -4,6 +4,16 @@
     non_camel_case_types,
     non_upper_case_globals
 )]
+// These come from keeping the function signatures and loops of the C++ code,
+// and from writing packed bases and CIGARs out bit by bit.
+#![allow(
+    clippy::chunks_exact_to_as_chunks,
+    clippy::identity_op,
+    clippy::needless_range_loop,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::upper_case_acronyms
+)]
 
 //! Rust translation of the [bwa-mem2](https://github.com/bwa-mem2/bwa-mem2) short-read aligner.
 //!

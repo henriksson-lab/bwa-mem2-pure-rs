@@ -444,10 +444,10 @@ impl FMI_search {
         T: Copy + Into<i64>,
     {
         let ref_seq_len_with_sentinel = ref_seq_len + 1;
-        let ref_seq_len_aligned =
-            (((usize::try_from(ref_seq_len_with_sentinel).expect("len") + CP_BLOCK_SIZE - 1)
-                / CP_BLOCK_SIZE)
-                * CP_BLOCK_SIZE) as i64;
+        let ref_seq_len_aligned = (usize::try_from(ref_seq_len_with_sentinel)
+            .expect("len")
+            .div_ceil(CP_BLOCK_SIZE)
+            * CP_BLOCK_SIZE) as i64;
         let ref_seq_len_with_sentinel_usize =
             usize::try_from(ref_seq_len_with_sentinel).expect("sa len");
         let bwt_len = usize::try_from(ref_seq_len_aligned).expect("aligned len");
@@ -1359,24 +1359,21 @@ impl FMI_search {
                             let mut new_smem = self.backward_ext(smem, a);
                             new_smem.m = u32::try_from(j).expect("m");
 
-                            if new_smem.s == 0 {
-                                if (num_curr == 0) && (j < cur_j) {
-                                    cur_j = j;
-                                    if (i32::try_from(smem.n).expect("n")
-                                        - i32::try_from(smem.m).expect("m")
-                                        + 1)
-                                        >= minSeedLen
-                                    {
-                                        let target = match_base
-                                            + usize::try_from(num_total_smem[tid])
-                                                .expect("num_total")
-                                            + num_smem;
-                                        if match_array.len() <= target {
-                                            match_array.resize(target + 1, SMEM::default());
-                                        }
-                                        match_array[target] = smem;
-                                        num_smem += 1;
+                            if new_smem.s == 0 && (num_curr == 0) && (j < cur_j) {
+                                cur_j = j;
+                                if (i32::try_from(smem.n).expect("n")
+                                    - i32::try_from(smem.m).expect("m")
+                                    + 1)
+                                    >= minSeedLen
+                                {
+                                    let target = match_base
+                                        + usize::try_from(num_total_smem[tid]).expect("num_total")
+                                        + num_smem;
+                                    if match_array.len() <= target {
+                                        match_array.resize(target + 1, SMEM::default());
                                     }
+                                    match_array[target] = smem;
+                                    num_smem += 1;
                                 }
                             }
                             if (new_smem.s != 0) && (new_smem.s != curr_s) {
@@ -2834,9 +2831,9 @@ mod tests {
             &mut all_total,
         );
 
-        let mut manual_query_pos = vec![0_i16, 0_i16];
-        let mut manual_min_intv = vec![2_i32, 2_i32];
-        let mut manual_rid = vec![0_i32, 1_i32];
+        let mut manual_query_pos = [0_i16, 0_i16];
+        let mut manual_min_intv = [2_i32, 2_i32];
+        let mut manual_rid = [0_i32, 1_i32];
         let mut manual_total = 0_i64;
         let mut manual_matches = Vec::new();
         let mut num_active = 2_i32;

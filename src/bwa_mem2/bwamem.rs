@@ -961,7 +961,7 @@ fn ks_introsort_mem_ars2(a: &mut [mem_alnreg_t]) {
             } else {
                 k = if mem_ars2_lt(&a[j], &a[i]) { i } else { j };
             }
-            let rp = a[k].clone();
+            let rp = a[k];
             if k != t {
                 a.swap(k, t);
             }
@@ -1055,7 +1055,7 @@ fn ks_introsort_mem_ars(a: &mut [mem_alnreg_t]) {
             } else {
                 k = if mem_ars_lt(&a[j], &a[i]) { i } else { j };
             }
-            let rp = a[k].clone();
+            let rp = a[k];
             if k != t {
                 a.swap(k, t);
             }
@@ -1738,7 +1738,7 @@ thread_local! {
         Vec<mem_chain_t>,
         Vec<ChainSpan>,
         Vec<mem_chain_t>,
-    )> = std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+    )> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
 }
 
 /// For each chain, drop short seeds whose `mem_seed_sw` score falls below `min_HSP_score`.
@@ -1829,7 +1829,7 @@ pub fn mem_chain_flt(opt: &mem_opt_t, n_chn_: i32, a_: &mut Vec<mem_chain_t>, _t
             // Move chains out of filtered into group (avoids cloning seeds Vec).
             // Filtered slots become default mem_chain_t (empty seeds Vec, no alloc).
             group.clear();
-            group.extend(filtered[start..end].iter_mut().map(|c| std::mem::take(c)));
+            group.extend(filtered[start..end].iter_mut().map(std::mem::take));
             ks_introsort_mem_flt(group);
 
             // pairwise chain comparisons
@@ -1956,8 +1956,7 @@ pub fn mem_collect_smem(
     let mut num_smem2 = 0_i64;
     let mut num_smem3 = 0_i64;
     let mut max_readlength = -1_i32;
-    let mut query_cum_len_ar = Vec::new();
-    query_cum_len_ar.resize(nseq_usize, 0);
+    let mut query_cum_len_ar = vec![0; nseq_usize];
 
     min_intv_ar.resize(nseq_usize.max(min_intv_ar.len()), 0);
     rid.resize(nseq_usize.max(rid.len()), 0);
@@ -2764,9 +2763,7 @@ pub fn sort_classify(mmc: &mut mem_cache, pcnt: i64) -> i64 {
         }
     }
     assert_eq!(pos8 + pos16, count);
-    for i in pos8..count {
-        seqPairArray[i] = seqPairArrayAux[i - pos8];
-    }
+    seqPairArray[pos8..count].copy_from_slice(&seqPairArrayAux[..pos16]);
     pos8 as i64
 }
 
@@ -4595,8 +4592,8 @@ pub fn mem_chain2aln_across_reads_v2(
             let w = opt.w << i;
             bswLeft.scalar_banded_swa_wrapper(
                 &mut work_pairs[..nump],
-                &left_ref_buf,
-                &left_qer_buf,
+                left_ref_buf,
+                left_qer_buf,
                 nump as i32,
                 1,
                 w,
@@ -4663,8 +4660,8 @@ pub fn mem_chain2aln_across_reads_v2(
             );
             bswLeft.get_scores16(
                 &mut work_pairs[..nump],
-                &left_ref_buf,
-                &left_qer_buf,
+                left_ref_buf,
+                left_qer_buf,
                 nump as i32,
                 1,
                 w,
@@ -4714,8 +4711,8 @@ pub fn mem_chain2aln_across_reads_v2(
             );
             bswLeft.get_scores8(
                 &mut work_pairs[..nump],
-                &left_ref_buf,
-                &left_qer_buf,
+                left_ref_buf,
+                left_qer_buf,
                 nump as i32,
                 1,
                 w,
@@ -4788,24 +4785,24 @@ pub fn mem_chain2aln_across_reads_v2(
                 match dispatch {
                     0 => bswRight.scalar_banded_swa_wrapper(
                         &mut work_pairs[..nump],
-                        &right_ref_buf,
-                        &right_qer_buf,
+                        right_ref_buf,
+                        right_qer_buf,
                         nump as i32,
                         1,
                         w,
                     ),
                     1 => bswRight.get_scores16(
                         &mut work_pairs[..nump],
-                        &right_ref_buf,
-                        &right_qer_buf,
+                        right_ref_buf,
+                        right_qer_buf,
                         nump as i32,
                         1,
                         w,
                     ),
                     2 => bswRight.get_scores8(
                         &mut work_pairs[..nump],
-                        &right_ref_buf,
-                        &right_qer_buf,
+                        right_ref_buf,
+                        right_qer_buf,
                         nump as i32,
                         1,
                         w,
@@ -5022,7 +5019,7 @@ mod tests {
     }
 
     fn pack_seq(seq: &[u8]) -> Vec<u8> {
-        let mut pac = vec![0_u8; (seq.len() + 3) / 4];
+        let mut pac = vec![0_u8; seq.len().div_ceil(4)];
         for (i, &base) in seq.iter().enumerate() {
             let shift = (((!i64::try_from(i).expect("i")) & 3) << 1) as u8;
             pac[i >> 2] |= base << shift;
@@ -5143,13 +5140,15 @@ mod tests {
 
     #[test]
     fn cal_max_gap_matches_original_formula_and_caps_to_band() {
-        let mut opt = mem_opt_t::default();
-        opt.a = 1;
-        opt.o_del = 6;
-        opt.e_del = 1;
-        opt.o_ins = 6;
-        opt.e_ins = 1;
-        opt.w = 100;
+        let opt = mem_opt_t {
+            a: 1,
+            o_del: 6,
+            e_del: 1,
+            o_ins: 6,
+            e_ins: 1,
+            w: 100,
+            ..Default::default()
+        };
         assert_eq!(cal_max_gap(&opt, 10), 5);
         assert_eq!(cal_max_gap(&opt, 1000), 200);
     }
@@ -5272,7 +5271,7 @@ mod tests {
                 fmi_ref.base.idx.pac.clone(),
             )
         };
-        let regs = vec![
+        let regs = [
             mem_alnreg_t {
                 score: 126,
                 qb: 0,

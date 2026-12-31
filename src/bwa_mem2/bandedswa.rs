@@ -59,7 +59,7 @@ const MAX_SEQ_LEN8: usize = 128;
 const MAX_SEQ_LEN16: usize = 32768;
 
 #[doc = "Original class: BandedPairWiseSW (bwa-mem2/src/bandedSWA.cpp)"]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct BandedPairWiseSW {
     pub mat: [i8; 25],
     pub m: i32,
@@ -104,31 +104,6 @@ const AMBIG_BASE: u8 = 4;
 const DUMMY1: i32 = 99;
 /// Query padding.
 const DUMMY2: i32 = 100;
-
-impl Default for BandedPairWiseSW {
-    fn default() -> Self {
-        Self {
-            mat: [0; 25],
-            m: 0,
-            end_bonus: 0,
-            zdrop: 0,
-            o_del: 0,
-            o_ins: 0,
-            e_del: 0,
-            e_ins: 0,
-            w_match: 0,
-            w_mismatch: 0,
-            w_open: 0,
-            w_extend: 0,
-            w_ambig: 0,
-            swTicks: 0,
-            SW_cells: 0,
-            setupTicks: 0,
-            sort1Ticks: 0,
-            sort2Ticks: 0,
-        }
-    }
-}
 
 // ------------------------------------------------------------------------------------
 // Banded SWA - vector code

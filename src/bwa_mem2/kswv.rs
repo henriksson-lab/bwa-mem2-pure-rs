@@ -43,7 +43,7 @@ pub struct kswq_t {
 pub use crate::bwa_mem2::ksw::kswr_t;
 
 #[doc = "Original class: kswv (bwa-mem2/src/kswv.h)"]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct kswv {
     pub m: i32,
     pub o_del: i32,
@@ -72,40 +72,6 @@ pub struct kswv {
     pub setupTicks: i64,
     pub swTicks: i64,
     pub sort2Ticks: i64,
-}
-
-impl Default for kswv {
-    fn default() -> Self {
-        Self {
-            m: 0,
-            o_del: 0,
-            o_ins: 0,
-            e_del: 0,
-            e_ins: 0,
-            w_match: 0,
-            w_mismatch: 0,
-            w_open: 0,
-            w_extend: 0,
-            w_ambig: 0,
-            F8: Vec::new(),
-            H8_0: Vec::new(),
-            H8_max: Vec::new(),
-            H8_1: Vec::new(),
-            rowMax8: Vec::new(),
-            F16: Vec::new(),
-            H16_0: Vec::new(),
-            H16_max: Vec::new(),
-            H16_1: Vec::new(),
-            rowMax16: Vec::new(),
-            maxRefLen: 0,
-            maxQerLen: 0,
-            g_qmax: 0,
-            sort1Ticks: 0,
-            setupTicks: 0,
-            swTicks: 0,
-            sort2Ticks: 0,
-        }
-    }
 }
 
 // --- kswv.cpp ---

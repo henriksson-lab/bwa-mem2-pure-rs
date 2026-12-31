@@ -644,9 +644,9 @@ mod tests {
             let start = 10 + i * 9;
             pairs.push(PairedRead {
                 name: names[i].as_str(),
-                r1: reference[start..start + 60].as_bytes(),
+                r1: &reference.as_bytes()[start..start + 60],
                 q1: qual,
-                r2: reference[start + 140..start + 200].as_bytes(),
+                r2: &reference.as_bytes()[start + 140..start + 200],
                 q2: qual,
             });
         }
@@ -748,8 +748,8 @@ mod tests {
             let mut fq2 = fs::File::create(&reads2).expect("create reads2");
             for i in 0..names.len() {
                 let start = 20 + i * 13;
-                let r1 = reference[start..start + 60].as_bytes();
-                let r2 = reference[start + 180..start + 240].as_bytes();
+                let r1 = &reference.as_bytes()[start..start + 60];
+                let r2 = &reference.as_bytes()[start + 180..start + 240];
                 writeln!(
                     fq1,
                     "@{}\n{}\n+\n{}",
@@ -1418,7 +1418,7 @@ mod tests {
     #[test]
     fn mates_are_rescued_next_to_hits_on_the_primary_assembly() {
         let chr = deterministic_reference(5000);
-        let mut region = chr[1000..1300].as_bytes().to_vec();
+        let mut region = chr.as_bytes()[1000..1300].to_vec();
         for at in (10..30).step_by(4) {
             region[at] = if region[at] == b'A' { b'C' } else { b'A' };
         }

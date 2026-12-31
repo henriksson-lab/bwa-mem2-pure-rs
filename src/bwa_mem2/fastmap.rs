@@ -454,7 +454,7 @@ pub(crate) fn process_batch(
     }
     if opt.flag & MEM_F_SMARTPE != 0 {
         let n_batch = batch.n_seqs.max(0) as usize;
-        let all_adjacent_pairs = n_batch % 2 == 0
+        let all_adjacent_pairs = n_batch.is_multiple_of(2)
             && batch.seqs.len() >= n_batch
             && batch.seqs[..n_batch]
                 .chunks_exact(2)
@@ -528,10 +528,8 @@ pub(crate) fn process_batch(
             }
             batch.sam_lines.clear();
             batch.sam_lines.reserve(sam_by_id.len());
-            for sam in sam_by_id {
-                if let Some(sam) = sam {
-                    batch.sam_lines.push(sam.into_string());
-                }
+            for sam in sam_by_id.into_iter().flatten() {
+                batch.sam_lines.push(sam.into_string());
             }
         }
     } else {
@@ -1565,18 +1563,20 @@ mod tests {
     fn update_a_scales_only_unset_scoring_fields() {
         let mut opt = *mem_opt_init();
         opt.a = 2;
-        let mut opt0 = mem_opt_t::default();
-        opt0.a = 1;
-        opt0.b = 0;
-        opt0.T = 5;
-        opt0.o_del = 0;
-        opt0.e_del = 7;
-        opt0.o_ins = 0;
-        opt0.e_ins = 0;
-        opt0.zdrop = 0;
-        opt0.pen_clip5 = 9;
-        opt0.pen_clip3 = 0;
-        opt0.pen_unpaired = 0;
+        let opt0 = mem_opt_t {
+            a: 1,
+            b: 0,
+            T: 5,
+            o_del: 0,
+            e_del: 7,
+            o_ins: 0,
+            e_ins: 0,
+            zdrop: 0,
+            pen_clip5: 9,
+            pen_clip3: 0,
+            pen_unpaired: 0,
+            ..Default::default()
+        };
 
         let old_b = opt.b;
         let old_t = opt.T;

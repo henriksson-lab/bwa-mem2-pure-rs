@@ -346,7 +346,7 @@ fn sais_with_sentinel<T: SaisSymbol>(text: &[T], alphabet: usize) -> Vec<i32> {
     let mut named_lms = Vec::with_capacity(sorted_lms.len());
     for &pos in &sorted_lms {
         let pos_us = usize::try_from(pos).expect("lms pos");
-        if prev.map_or(true, |p| !same_lms_substring(text, &is_s, p, pos_us)) {
+        if prev.is_none_or(|p| !same_lms_substring(text, &is_s, p, pos_us)) {
             name += 1;
         }
         named_lms.push((pos, u32::try_from(name).expect("lms name")));
@@ -1213,6 +1213,16 @@ pub fn sais_suffixes_u32_upstream_port(binary_ref_seq: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+#[doc = "Original function: saisxx_bwt:578"]
+pub(crate) fn saisxx_bwt(
+    _arg0: crate::support::Opaque,
+    _arg1: crate::support::Opaque,
+    _arg2: crate::support::Opaque,
+    _arg3: crate::support::Opaque,
+) -> crate::support::Opaque {
+    crate::support::stub::<crate::support::Opaque>("saisxx_bwt")
+}
+
 #[cfg(test)]
 mod real_sais_tests {
     use super::{
@@ -1405,14 +1415,4 @@ mod real_sais_tests {
             );
         }
     }
-}
-
-#[doc = "Original function: saisxx_bwt:578"]
-pub(crate) fn saisxx_bwt(
-    _arg0: crate::support::Opaque,
-    _arg1: crate::support::Opaque,
-    _arg2: crate::support::Opaque,
-    _arg3: crate::support::Opaque,
-) -> crate::support::Opaque {
-    crate::support::stub::<crate::support::Opaque>("saisxx_bwt")
 }

@@ -766,9 +766,9 @@ pub(crate) fn ksw_u8_slices(
     #[cfg(target_arch = "x86_64")]
     {
         // SSE2 striped Farrar kernel — matches C++ ksw_u8 byte-for-byte.
-        return ksw_u8_sse2::run(
+        ksw_u8_sse2::run(
             query, m, mat, q_max, tlen, target, o_del, e_del, o_ins, e_ins, xtra,
-        );
+        )
     }
     #[cfg(not(target_arch = "x86_64"))]
     ksw_u8_slices_scalar(
@@ -1320,8 +1320,7 @@ pub fn ksw_extend2(
     // allocate memory (eh = score array, qp = query profile)
     let mut eh = Vec::new();
     eh.resize(qlen_usize + 1, eh_t::default());
-    let mut qp = Vec::new();
-    qp.resize(qlen_usize * m_usize, 0);
+    let mut qp = vec![0; qlen_usize * m_usize];
 
     // generate the query profile
     let mut idx = 0_usize;

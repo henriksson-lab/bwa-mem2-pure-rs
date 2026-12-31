@@ -2099,7 +2099,7 @@ mod tests {
     use crate::bwa_mem2::ksw::{kswr_t, KSW_XSTART};
 
     fn pack_seq(seq: &[u8]) -> Vec<u8> {
-        let mut pac = vec![0_u8; (seq.len() + 3) / 4];
+        let mut pac = vec![0_u8; seq.len().div_ceil(4)];
         for (i, &base) in seq.iter().enumerate() {
             let shift = (((!i64::try_from(i).expect("i")) & 3) << 1) as u8;
             pac[i >> 2] |= base << shift;

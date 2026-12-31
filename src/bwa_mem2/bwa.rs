@@ -29,6 +29,8 @@ pub struct bseq1_t {
     pub seq: Option<Box<str>>,
     pub qual: Option<Box<str>>,
     pub sam: Option<Box<str>>,
+    // Boxed to keep this struct small, since most callers do not use it.
+    #[allow(clippy::box_collection)]
     #[doc(hidden)]
     pub alignments: Option<Box<Vec<crate::mem_api::MemAlignment>>>,
 }
@@ -496,7 +498,7 @@ pub fn bwa_gen_cigar2(
             }
         }
         kputw(u, &mut str);
-        if let Some(nm) = nm_slot.as_deref_mut() {
+        if let Some(nm) = nm_slot {
             *nm = n_mm + n_gap;
         }
         md = str.s;
@@ -716,7 +718,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     fn pack_seq(seq: &[u8]) -> Vec<u8> {
-        let mut pac = vec![0_u8; (seq.len() + 3) / 4];
+        let mut pac = vec![0_u8; seq.len().div_ceil(4)];
         for (i, &base) in seq.iter().enumerate() {
             let shift = (((!i64::try_from(i).expect("i")) & 3) << 1) as u8;
             pac[i >> 2] |= base << shift;
