@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this project is
 
-A line-by-line port of the upstream BWA-MEM2 short-read aligner (C++) to Rust. The goal is the same output as the upstream tool for valid input, not a clean-room rewrite. Upstream bugs are not reproduced; every deliberate difference is listed in `DEVIATIONS.md`. The original C++ tree is vendored in `bwa-mem2/` and the Rust translation lives in `src/bwa_mem2/` — one Rust module per C++ source/header file.
+A line-by-line port of the upstream BWA-MEM2 short-read aligner (C++) to Rust. The goal is the same output as the upstream tool for valid input, not a clean-room rewrite. Upstream bugs are not reproduced and are listed in `UPSTREAM_BUGS.md`; other deliberate differences are in `DEVIATIONS.md`. The original C++ tree is vendored in `bwa-mem2/` and the Rust translation lives in `src/bwa_mem2/` — one Rust module per C++ source/header file.
 
 ## Build, run, test
 
@@ -49,7 +49,7 @@ The `*.report.json` files at the root are intermediate `ccc-rs analyze` outputs 
 
 ### Parity workflow
 
-Output parity with upstream is verified by SAM diffing. `bwa-mem2/` ships its own `Makefile` and `libbwa.a` — you can build the C++ tool and use it as the reference. `scripts/benchmark-real-data.sh` runs the Rust port at `-t 1` and `-t 2` with a fixed `-K` chunk size and `cmp`s the SAM bodies (skipping `@PG` headers, which differ in `CL:`). `scripts/conformance-bwa.sh` runs a broader Rust-vs-C++ matrix over default PE/SE, thread counts, small `-K`, and non-default options. It writes `report.tsv` under `.tmp/conformance_bwa/`. `DEVIATION` rows are the corrected upstream bugs of `DEVIATIONS.md`; every other difference is a failure.
+Output parity with upstream is verified by SAM diffing. `bwa-mem2/` ships its own `Makefile` and `libbwa.a` — you can build the C++ tool and use it as the reference. `scripts/benchmark-real-data.sh` runs the Rust port at `-t 1` and `-t 2` with a fixed `-K` chunk size and `cmp`s the SAM bodies (skipping `@PG` headers, which differ in `CL:`). `scripts/conformance-bwa.sh` runs a broader Rust-vs-C++ matrix over default PE/SE, thread counts, small `-K`, and non-default options. It writes `report.tsv` under `.tmp/conformance_bwa/`. `DEVIATION` rows are the corrected upstream bugs of `UPSTREAM_BUGS.md`; every other difference is a failure.
 
 ## Parity status
 
