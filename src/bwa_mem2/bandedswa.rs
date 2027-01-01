@@ -177,7 +177,7 @@ impl BandedPairWiseSW {
     ///
     /// This is upstream's `smithWatermanBatchWrapper{8,16}` body followed by
     /// `smithWaterman{128,256,512}_{8,16}`, which are six copies of the same algorithm for
-    /// different vector types. Differences from upstream are listed in DEVIATIONS.md.
+    /// different vector types. Corrected bugs of upstream are listed in UPSTREAM_BUGS.md.
     #[inline(always)]
     fn sw_batch<V: SwVec>(
         &self,

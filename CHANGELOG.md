@@ -28,7 +28,8 @@
 
 ### Changed alignments
 
-Upstream bugs are no longer reproduced. `DEVIATIONS.md` lists every difference.
+Upstream bugs are no longer reproduced. `UPSTREAM_BUGS.md` lists them, and
+`DEVIATIONS.md` all other differences.
 With default options few records change, mostly rescued mates at the ends of
 contigs, and pairs on references with an `.alt` file. Index files are
 byte-identical to upstream's.

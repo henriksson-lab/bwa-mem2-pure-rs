@@ -5,7 +5,7 @@ A faithful Rust translation of `bwa-mem2`
 * 2026-12-29: Version 0.3.0, hardened after 15 rounds of audits:
   * Errors are returned instead of ending the process, and damaged input is reported
   * The binary picks the vector instructions of the CPU at run time
-  * Upstream bugs are no longer reproduced, see [DEVIATIONS.md](DEVIATIONS.md). This changes a few records, mostly rescued mates at the ends of contigs, and pairs on references with an `.alt` file such as hg38
+  * Upstream bugs are no longer reproduced, see [UPSTREAM_BUGS.md](UPSTREAM_BUGS.md). This changes a few records, mostly rescued mates at the ends of contigs, and pairs on references with an `.alt` file such as hg38
   * The API has changed: only `mem_api`, `output` and the error type are public
   * The tests also run on Windows, macOS and ARM
 * 2026-09-25: Optimization of load time; now faster than original
@@ -50,7 +50,8 @@ One binary works on every x86-64 CPU: the fastest instructions (up to AVX-512) a
 time, and all of them give the same output. There is no need for `target-cpu=native`.
 
 For valid input the output is that of upstream, except where upstream has bugs.
-[DEVIATIONS.md](DEVIATIONS.md) lists all differences.
+[UPSTREAM_BUGS.md](UPSTREAM_BUGS.md) lists the bugs, and
+[DEVIATIONS.md](DEVIATIONS.md) all other differences.
 
 ### Input Pipes and Remote Inputs
 

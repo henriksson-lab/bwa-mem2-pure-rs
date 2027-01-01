@@ -34,7 +34,7 @@ for _ in range(n):
                 m=(127-h0)//a
                 if m<1: continue
                 q=q[:m]
-            # Upstream computes the band differently, see DEVIATIONS.md. Leave out where it matters.
+            # Upstream computes the band differently, see UPSTREAM_BUGS.md. Leave out where it matters.
             gain=[(len(q)*a+eb-o,e) for o,e in ((od,ed),(oi,ei))]
             up=min(g%(1<<bits)//e+1 for g,e in gain); here=max(1<<30 if g<0 else g//e+1 for g,e in gain)
             if min(w,up)!=min(w,here): continue

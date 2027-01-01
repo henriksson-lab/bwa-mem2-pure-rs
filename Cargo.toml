@@ -15,6 +15,7 @@ include = [
     "/CHANGELOG.md",
     "/README.md",
     "/DEVIATIONS.md",
+    "/UPSTREAM_BUGS.md",
     "/LICENSE",
     "/examples/**",
     "/src/lib.rs",

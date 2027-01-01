@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Compare the banded Smith-Waterman kernels with upstream's own, on random extensions.
 # In rare cases upstream's result depends on the other extensions in the same vector, or on stale
-# cells, see DEVIATIONS.md. So each one runs there both in its batch and on its own, and one of the
-# two results has to match.
+# cells, see BWA_MEM2-B026 in UPSTREAM_BUGS.md. So each one runs there both in its batch and on its
+# own, and one of the two results has to match.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

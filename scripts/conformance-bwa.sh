@@ -124,7 +124,7 @@ PY
 run_case() {
   local name="$1"
   local mode="$2"
-  # "same", or "differs" for the corrected upstream bugs in DEVIATIONS.md.
+  # "same", or "differs" for the corrected upstream bugs in UPSTREAM_BUGS.md.
   local expect="$3"
   shift 3
   [[ " $DIFFERS " == *" $name "* ]] && expect="differs"
