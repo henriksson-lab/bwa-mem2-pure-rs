@@ -15,7 +15,7 @@ A faithful Rust translation of `bwa-mem2`
 * 2026-05-31: new audit; many edge cases now handled better
 * 2026-05-15: the `bwa-mem2-rs` binary can be built with mimalloc for about 10% better wall time
 * 2026-04-30: Index generation now as fast as original
-* 2026-04-26: Passing all tests so far, speed on par with original. More testing needed though - use on your own risk!
+* 2026-04-26: Passing all tests so far, speed on par with original.
 
 Anyone interested in BWA-MEM2 might also be interested in [BWA-MEM3](https://github.com/fg-labs/bwa-mem3). BWA-MEM3 adds features and has correctness fixes but is in C++; while our BWA-MEM2-RS crate aims to replicate the original BWA-MEM2 C++ codebase behavior faithfully, but in Rust.
 
@@ -196,23 +196,6 @@ all cases.
 | `index` of E. coli | 3.1 s | 3.1 s | 108 MB | 110 MB |
 
 `scripts/benchmark-median-real-data.sh` measures the elapsed time on an idle machine.
-
-### Historical Index Benchmark
-
-The historical README index-construction benchmark used the first approximately
-50 MB of HOVD FASTA records from
-`/husky/henriksson/atrandi/kraken_ref/hovd/rep2/HOVD-geneseqences.fasta`,
-written to `.tmp/index_bench_hovd50/hovd_first_records_50mb.fa`. That source
-file is no longer available, so these numbers are from an older version.
-
-| Command | Wall time | Max RSS |
-|---|---:|---:|
-| `bwa-mem2-rs index` | 33.90s | 1,215,016 KB |
-| upstream `bwa-mem2.avx512bw index` | 33.09s | 1,278,304 KB |
-| Rust/C++ ratio | 1.02x | 0.95x |
-
-The generated `.amb`, `.ann`, `.pac`, `.0123`, and `.bwt.2bit.64` files were
-md5-identical between Rust and upstream C++ for that historical fixture.
 
 ## License
 
